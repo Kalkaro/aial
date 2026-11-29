@@ -110,9 +110,81 @@ ShellRoot {
         }, config.searchOptions));
     }
 
+    // The value of an arithmetic query like "2+2" or "(3+4)*2^3", shown after it as "=4". Null when
+    // the text is not an expression with at least one operator. Parsed by hand rather than eval'd.
+    function calculate(text) {
+        let tokens = text.replace(/\s+/g, "").replace(/[×x]/g, "*").replace(/÷/g, "/").replace(/,/g, ".")
+                         .match(/\d+\.?\d*|\.\d+|[-+*\/^%!()]|./g);
+        if (!tokens || !/[-+*\/^%!]/.test(text) || !/\d/.test(text))
+            return null;
+        let at = 0;
+        let fail = false;
+        function primary() {
+            let token = tokens[at++];
+            if (token === "(") {
+                let value = sum();
+                if (tokens[at++] !== ")")
+                    fail = true;
+                return value;
+            }
+            if (token === "-") return -power();
+            if (token === "+") return power();
+            if (token !== undefined && /^(\d|\.\d)/.test(token)) return parseFloat(token);
+            fail = true;
+            return 0;
+        }
+        // n! for a whole n from 0 to 170, the last whose factorial fits in a double.
+        function postfix() {
+            let value = primary();
+            while (tokens[at] === "!") {
+                at++;
+                if (!Number.isInteger(value) || value < 0 || value > 170) {
+                    fail = true;
+                    return 0;
+                }
+                let result = 1;
+                for (let i = 2; i <= value; i++)
+                    result *= i;
+                value = result;
+            }
+            return value;
+        }
+        function power() {
+            let base = postfix();
+            if (tokens[at] === "^") {
+                at++;
+                return Math.pow(base, power());
+            }
+            return base;
+        }
+        function product() {
+            let value = power();
+            while (tokens[at] === "*" || tokens[at] === "/" || tokens[at] === "%") {
+                let op = tokens[at++];
+                let right = power();
+                value = op === "*" ? value * right : op === "/" ? value / right : value % right;
+            }
+            return value;
+        }
+        function sum() {
+            let value = product();
+            while (tokens[at] === "+" || tokens[at] === "-") {
+                let op = tokens[at++];
+                let right = product();
+                value = op === "+" ? value + right : value - right;
+            }
+            return value;
+        }
+        let value = sum();
+        if (fail || at !== tokens.length || !isFinite(value))
+            return null;
+        return String(parseFloat(value.toPrecision(12)));
+    }
+
     function matchApps() {
-        // A shell command is the field's text, with no result row to repeat it.
-        if (shellMode) {
+        // A shell command is the field's text, with no result row to repeat it. A query starting with a
+        // digit, or a calculation like "(1+2)*3", is arithmetic rather than an app, so neither lists apps.
+        if (shellMode || (!menuMode && (/^\s*\d/.test(input.text) || calculate(input.text) !== null))) {
             results = [];
             selected = 0;
             selectionExplicit = false;
@@ -296,6 +368,16 @@ ShellRoot {
         presence.value = 0;
     }
 
+    // A copied line that looks like a password: one word of 8 to 64 characters with a digit and at least
+    // three of lowercase, uppercase, digits and symbols. Anything made only of words (a repo name like
+    // "user/some-repo", a file name with an extension, a hyphenated phrase) or shaped like a URL, path or address is not.
+    function looksLikePassword(text) {
+        if (!/^\S{8,64}$/.test(text) || !/\d/.test(text) || text.includes("/") || /^[~.]|@.+\.[a-z]{2,}$|\.[a-z]{2,4}$/i.test(text))
+            return false;
+        let classes = [/[a-z]/, /[A-Z]/, /\d/, /[^a-zA-Z\d]/].filter(pattern => pattern.test(text)).length;
+        return classes >= 3;
+    }
+
     // Like rofi -display-columns 2, a line shows the column after its first
     // tab, so cliphist's "id<TAB>preview" lines show just the preview.
     function menuEntry(line, images) {
@@ -306,7 +388,9 @@ ShellRoot {
         let image = columns.length === 2 && /^\d+$/.test(columns[0]) && /^\[\[ binary data .* \d+x\d+ \]\]$/.test(title);
         // It is listed as "Image 2 MiB"; the line itself still goes back to launch.sh unchanged.
         let size = image && /^\[\[ binary data (.*) \S+ \d+x\d+ \]\]$/.exec(title);
-        return {title: size ? "Image " + size[1] : title, kind: "line", line: line, icon: image ? "image-x-generic" : "text-x-generic",
+        // A password is listed as round dots, one per character up to 12; the line still goes back unchanged.
+        let hidden = !image && looksLikePassword(title.trim());
+        return {title: hidden ? "" : size ? "Image " + size[1] : title, dots: hidden ? Math.min(12, title.trim().length) : 0, kind: "line", line: line, icon: image ? "image-x-generic" : "text-x-generic",
                 image: image && images ? fileUrl(images + "/" + columns[0]) : ""};
     }
 
@@ -738,6 +822,21 @@ ShellRoot {
                     }
                 }
 
+                // The result of an arithmetic query, in gray after the typed text.
+                Text {
+                    readonly property var value: root.menuMode || root.shellMode ? null : root.calculate(input.text)
+                    x: input.x + input.leftPadding + input.contentWidth + 10
+                    y: (searchRow.height - height) / 2
+                    width: Math.max(0, input.x + input.width - x)
+                    text: "= " + value
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    font.family: root.fontFamily
+                    font.pixelSize: config.searchFontSize
+                    color: Qt.alpha(theme.base05, 0.5)
+                    visible: value !== null
+                }
+
                 TextField {
                     id: input
                     x: 62
@@ -946,6 +1045,21 @@ ShellRoot {
                                     sourceSize.height: 46
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
+                                }
+                            }
+                        }
+
+                        // A copied password, as round dots in the title's colour, sized from the font so they match its text.
+                        Row {
+                            x: 64
+                            y: (parent.height - height) / 2
+                            spacing: Math.round(config.fontSize * 0.3)
+                            visible: Boolean(resultRow.modelData.dots)
+                            Repeater {
+                                model: resultRow.modelData.dots || 0
+                                Rectangle {
+                                    width: Math.round(config.fontSize * 0.5); height: width; radius: width / 2
+                                    color: Qt.tint(root.titleColor, Qt.alpha(root.selectedTitleColor, resultRow.lit))
                                 }
                             }
                         }
