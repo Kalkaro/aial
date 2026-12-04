@@ -23,6 +23,9 @@ ShellRoot {
     readonly property string fontFamily: config.fontFamily || bundledFont.name
 
     property bool opened: Quickshell.env("APPLESEARCH_HIDDEN") !== "1"
+    // Keyboard focus stays on the panel until the Escape key that closed it is released,
+    // so neither the pressed key nor its release leaks to the app behind it.
+    property bool escapeHeld: false
     property var results: []
     property int selected: 0
     property bool selectionExplicit: false
@@ -235,6 +238,8 @@ ShellRoot {
     function showPanel() {
         config.refresh();
         theme.refresh();
+        escapeHeld = false;
+        escapeTimer.stop();
         if (menuMode) {
             // A search replaces a menu, even one still fading out.
             answerMenu(null);
@@ -263,15 +268,32 @@ ShellRoot {
         focusTimer.restart();
     }
 
-    function hidePanel() {
+    function releaseEscape() {
+        if (!escapeHeld)
+            return;
+        escapeHeld = false;
+        escapeTimer.stop();
+        if (!opened)
+            grab.active = false;
+    }
+
+    function hidePanel(holdEscape) {
         // Hiding without picking a line cancels a menu.
         answerMenu(null);
         answerPending();
-        // Focus returns immediately; the card fades out with its content.
+        // Closing with Escape fades the card out at once, while holding keyboard
+        // focus until the key is released so it does not leak to the app behind.
+        escapeHeld = Boolean(holdEscape);
+        if (escapeHeld) {
+            navigation.forceActiveFocus();
+            escapeTimer.restart();
+        } else {
+            escapeTimer.stop();
+            grab.active = false;
+        }
         opened = false;
         menuHeld = false;
         panel.fade = 0;
-        grab.active = false;
         focusTimer.stop();
     }
 
@@ -320,6 +342,7 @@ ShellRoot {
         hoverPosition = null;
         menuHeld = fresh && menuEntries.slice(0, config.rows).some(entry => entry.image);
         menuHeldSince = Date.now();
+        navigation.forceActiveFocus();
     }
 
     function applyPendingMenu() {
@@ -557,7 +580,7 @@ ShellRoot {
         function onFocusedMonitorChanged() {
             // A closed panel moves to the focused monitor ahead of opening there.
             if (!root.screenPending) {
-                if (!panel.shown)
+                if (!panel.shown && !root.escapeHeld)
                     root.chooseScreen();
                 return;
             }
@@ -575,13 +598,19 @@ ShellRoot {
                 grab.active = true;
         }
     }
+    // Fallback in case the Escape release event never arrives, so focus cannot stay held.
+    Timer {
+        id: escapeTimer
+        interval: 750
+        onTriggered: root.releaseEscape()
+    }
 
     PanelWindow {
         id: panel
         screen: root.targetScreen
         // Open, or fading out after closing.
         readonly property bool shown: !root.screenPending && (root.opened || fade > 0)
-        visible: shown || (!root.screenPending && root.keepMapped)
+        visible: shown || (!root.screenPending && (root.escapeHeld || root.keepMapped))
         onShownChanged: if (!shown) root.resetPanel()
         // Closing fades the card out in place; reopening fades it back in.
         property real fade: root.opened ? 1 : 0
@@ -604,12 +633,16 @@ ShellRoot {
         exclusionMode: ExclusionMode.Ignore
         WlrLayershell.namespace: root.namespace
         WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+        WlrLayershell.keyboardFocus: (root.opened || root.escapeHeld) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
 
         HyprlandFocusGrab {
             id: grab
             windows: [panel]
-            onCleared: if (root.opened) root.hidePanel()
+            onCleared: {
+                root.releaseEscape();
+                if (root.opened)
+                    root.hidePanel();
+            }
         }
 
         // Loads the thumbnails of a menu waiting to replace this one. The rows built afterwards
@@ -890,7 +923,25 @@ ShellRoot {
             // keys here first; a menu, which has no search field, focuses this instead.
             Item {
                 id: navigation
-                Keys.onEscapePressed: root.hidePanel()
+                Keys.onPressed: event => {
+                    if (event.key === Qt.Key_Escape) {
+                        event.accepted = true;
+                        if (root.opened && !event.isAutoRepeat)
+                            root.hidePanel(true);
+                        else if (root.escapeHeld)
+                            escapeTimer.restart();
+                        return;
+                    }
+                    // Swallow stray keys while waiting for Escape to be released.
+                    if (root.escapeHeld)
+                        event.accepted = true;
+                }
+                Keys.onReleased: event => {
+                    if (event.key === Qt.Key_Escape && !event.isAutoRepeat && root.escapeHeld) {
+                        event.accepted = true;
+                        root.releaseEscape();
+                    }
+                }
                 // Like the wheel, the keys stop at the first and last rows.
                 Keys.onDownPressed: event => {
                     if (root.results.length)
