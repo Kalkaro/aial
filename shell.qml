@@ -573,7 +573,9 @@ ShellRoot {
 
     function releaseMenu() {
         menuHeld = false;
-        // The card fades in from here, not from when the menu was asked for.
+        // Start both fade-in and vertical expansion from here so the open animation never plays invisibly.
+        expansion.velocity = 0;
+        expansion.value = Math.min(72, expansion.target);
         presence.velocity = 0;
         presence.value = 0;
     }
@@ -1036,7 +1038,7 @@ ShellRoot {
                     asynchronous: true
                     onStatusChanged: {
                         if (root.pendingMenu !== null && (status === Image.Ready || status === Image.Error))
-                            root.checkPendingMenuReady();
+                            Qt.callLater(root.checkPendingMenuReady);
                     }
                 }
             }
@@ -1898,8 +1900,8 @@ ShellRoot {
                             opacity: 0
                             visible: opacity > 0
                             onLoaded: {
-                                if (root.menuHeld && item && item.settled)
-                                    root.checkMenuReady();
+                                if (root.menuHeld)
+                                    Qt.callLater(root.checkMenuReady);
                             }
                             // One that is there as its row is built, from the cache, shows at once.
                             // One that loads fades in.
@@ -1907,7 +1909,7 @@ ShellRoot {
                                 fadeIn.stop();
                                 if (!ready)
                                     opacity = 0;
-                                else if (Date.now() - resultRow.boundAt < 30)
+                                else if (root.menuHeld || Date.now() - resultRow.boundAt < 30)
                                     opacity = 1;
                                 else
                                     fadeIn.start();
@@ -1917,6 +1919,10 @@ ShellRoot {
                                 readonly property bool ready: picture.status === Image.Ready
                                 readonly property bool failed: picture.status === Image.Error
                                 readonly property bool settled: ready || failed
+                                onSettledChanged: {
+                                    if (settled && root.menuHeld)
+                                        Qt.callLater(root.checkMenuReady);
+                                }
                                 radius: Math.max(0, card.radius - 16)
                                 color: "transparent"
                                 Image {
@@ -1927,10 +1933,6 @@ ShellRoot {
                                     sourceSize.height: 46
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
-                                    onStatusChanged: {
-                                        if (root.menuHeld && (status === Image.Ready || status === Image.Error))
-                                            root.checkMenuReady();
-                                    }
                                 }
                             }
                         }
