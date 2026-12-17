@@ -106,5 +106,8 @@ QtObject {
         onFileChanged: reload()
     }
 
-    Component.onCompleted: load(configFile.text())
+    Component.onCompleted: {
+        load(configFile.text());
+        configFile.blockLoading = false;
+    }
 }

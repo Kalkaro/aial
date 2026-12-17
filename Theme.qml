@@ -45,18 +45,23 @@ QtObject {
         return found;
     }
 
-    // The file the colors came from. A different one replaces them rather than adding to them.
+    // The file and text the colors came from, so re-reading an unchanged palette leaves bindings alone.
     property string loadedPath: ""
+    property string loadedText: ""
 
     function switchFile() {
         if (paletteFile.path === loadedPath)
             return;
         loadedPath = paletteFile.path;
+        loadedText = "";
         colors = ({});
     }
 
     function load(text) {
         switchFile();
+        if (text === loadedText)
+            return;
+        loadedText = text;
         try {
             colors = Object.assign({}, colors, valid(JSON.parse(text)));
         } catch (error) {
@@ -76,5 +81,8 @@ QtObject {
         onFileChanged: reload()
     }
 
-    Component.onCompleted: load(paletteFile.text())
+    Component.onCompleted: {
+        load(paletteFile.text());
+        paletteFile.blockLoading = false;
+    }
 }

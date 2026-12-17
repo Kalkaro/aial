@@ -42,6 +42,7 @@ ShellRoot {
     property bool shellDetected: false
     // Enabled automatically when yt-dlp is installed on the user's PATH.
     property bool ytdlpAvailable: false
+    property real lastYtdlpProbe: 0
     property string downloadUrl: ""
     // "", "pending", "downloading", "ready", "unsupported", "error"
     property string downloadState: ""
@@ -79,7 +80,10 @@ ShellRoot {
     // itself, where Hyprland can scan it out directly, so the window goes while one is focused.
     readonly property bool keepMapped: !(Hyprland.focusedMonitor?.activeWorkspace?.hasFullscreen ?? false)
     readonly property string namespace: Quickshell.env("APPLESEARCH_NAMESPACE") || "aial"
+    readonly property string ctlPath: Quickshell.env("APPLESEARCH_CTL")
+    property int ctlSeenLines: 1
     readonly property string directory: Quickshell.env("APPLESEARCH_SOURCE_DIR") || decodeURIComponent(Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, ""))
+    readonly property string launcherBin: Quickshell.env("APPLESEARCH_BIN") || (directory + "/launch.sh")
     // A menu has no search field, so its lines start at the top of the card.
     readonly property int searchHeight: menuMode ? 0 : 72
     // The rows set in the config fit; a longer list scrolls. Without results only the search row shows.
@@ -93,34 +97,68 @@ ShellRoot {
     // Apps are searched as in wave-launcher: the same entries, its port of
     // rofi's drun matching and order, and its default settings.
     property int appReloadCounter: 0
+    property var iconUrlCache: ({})
     Connections {
         target: DesktopEntries
         function onApplicationsChanged() {
+            root.iconUrlCache = ({});
             root.appReloadCounter++;
         }
     }
     readonly property var applications: {
         root.appReloadCounter;
         let entries = Array.from(DesktopEntries.applications.values);
-        return entries.filter((entry, index, all) =>
-            !entry.noDisplay && index === all.findIndex(candidate => candidate.id === entry.id));
+        let seen = {};
+        let unique = [];
+        for (let i = 0; i < entries.length; i++) {
+            let entry = entries[i];
+            if (entry.noDisplay || seen[entry.id])
+                continue;
+            seen[entry.id] = true;
+            unique.push(entry);
+        }
+        return unique;
     }
-    readonly property var preparedApplications: applications.map(entry => RofiSearch.prepareApplication(entry))
+    readonly property var preparedApplications: RofiSearch.indexApplications(
+        applications.map(entry => RofiSearch.prepareApplication(entry)))
     // Apps installed or removed while a query is open update its results.
     onPreparedApplicationsChanged: if (!menuMode) matchApps()
 
     // Launches are recorded in rofi's drun history format, which lists recently
     // launched apps first. Panels in other namespaces share the file.
     property var drunHistory: ({})
+    property string drunCacheText: ""
     FileView {
         id: drunCache
         path: (Quickshell.env("XDG_CACHE_HOME") || Quickshell.env("HOME") + "/.cache") + "/applesearch.druncache"
         blockLoading: true
         watchChanges: true
         printErrors: false
-        onLoaded: root.drunHistory = RofiSearch.parseDrunHistory(text())
+        onLoaded: {
+            let content = text();
+            if (content === root.drunCacheText)
+                return;
+            root.drunCacheText = content;
+            root.drunHistory = RofiSearch.parseDrunHistory(content);
+        }
         onFileChanged: reload()
     }
+
+    // Precomputed regexes reused across keystrokes and clipboard lines.
+    readonly property var reCalcDigit: /\d/
+    readonly property var reCalcOp: /[-+*\/^%!]/
+    readonly property var reUrl: /^https?:\/\/[^\s/$.?#].\S*$/i
+    readonly property var reTwitterUrl: /^https?:\/\/([^/]*\.)?(x|twitter|vxtwitter|fxtwitter|fixupx)\.com\//i
+    readonly property var rePasswordShape: /^\S{8,64}$/
+    readonly property var rePasswordSkip: /^[~.]|@.+\.[a-z]{2,}$|\.[a-z]{2,4}$/i
+    readonly property var rePasswordLower: /[a-z]/
+    readonly property var rePasswordUpper: /[A-Z]/
+    readonly property var rePasswordSymbol: /[^a-zA-Z\d]/
+    readonly property var reDigitsOnly: /^\d+$/
+    readonly property var reCliphistImage: /^\[\[ binary data .* \d+x\d+ \]\]$/
+    readonly property var reCliphistSize: /^\[\[ binary data (.*) \S+ \d+x\d+ \]\]$/
+
+    readonly property var calcResult: menuMode || shellMode || downloadMode ? null : calculate(input.text)
 
     function searchApplications(text) {
         if (text.trim().length === 0)
@@ -128,16 +166,19 @@ ShellRoot {
         // rofi-search.js still lets the history order name matches, so it gets none when it is off.
         return RofiSearch.search(text, preparedApplications, Object.assign({
             drunHistory: config.historyEnabled ? drunHistory : ({}),
-            useDrunHistory: config.historyEnabled
+            useDrunHistory: config.historyEnabled,
+            returnResults: true
         }, config.searchOptions));
     }
 
     // The value of an arithmetic query like "2+2" or "(3+4)*2^3", shown after it as "=4". Null when
     // the text is not an expression with at least one operator. Parsed by hand rather than eval'd.
     function calculate(text) {
+        if (!text || !reCalcOp.test(text) || !reCalcDigit.test(text))
+            return null;
         let tokens = text.replace(/\s+/g, "").replace(/[×x]/g, "*").replace(/÷/g, "/").replace(/,/g, ".")
                          .match(/\d+\.?\d*|\.\d+|[-+*\/^%!()]|./g);
-        if (!tokens || !/[-+*\/^%!]/.test(text) || !/\d/.test(text))
+        if (!tokens)
             return null;
         let at = 0;
         let fail = false;
@@ -205,10 +246,14 @@ ShellRoot {
 
     function extractUrl(text) {
         let trimmed = text.trim();
-        return /^https?:\/\/[^\s/$.?#].\S*$/i.test(trimmed) ? trimmed : "";
+        return reUrl.test(trimmed) ? trimmed : "";
     }
 
-    function probeYtdlp() {
+    function probeYtdlp(force) {
+        let now = Date.now();
+        if (!force && (ytdlpAvailable || (lastYtdlpProbe > 0 && now - lastYtdlpProbe < 30000)))
+            return;
+        lastYtdlpProbe = now;
         if (!ytdlpProbe.running)
             ytdlpProbe.running = true;
     }
@@ -241,7 +286,10 @@ ShellRoot {
     }
 
     function updateDownload(text) {
-        let url = ytdlpAvailable && !menuMode && !shellMode ? extractUrl(text) : "";
+        let rawUrl = !menuMode && !shellMode ? extractUrl(text) : "";
+        if (rawUrl && !ytdlpAvailable)
+            probeYtdlp(true);
+        let url = ytdlpAvailable ? rawUrl : "";
         if (!url) {
             if (downloadUrl || downloadState)
                 clearDownload();
@@ -264,7 +312,7 @@ ShellRoot {
         let result = (title || "").trim();
         let lowerExt = (extractor || "").toLowerCase();
         let isTwitter = lowerExt.startsWith("twitter")
-            || /^https?:\/\/([^/]*\.)?(x|twitter|vxtwitter|fxtwitter|fixupx)\.com\//i.test(url || "");
+            || reTwitterUrl.test(url || "");
         if (isTwitter && result) {
             let stripped = "";
             if (uploader && result.startsWith(uploader + " - ")) {
@@ -287,7 +335,7 @@ ShellRoot {
         downloadState = "downloading";
         downloadProgress = -1;
         let job = ++downloadJobId;
-        let cmd = [directory + "/launch.sh", "--download"];
+        let cmd = [launcherBin, "--download"];
         if (config.downloadDirectory)
             cmd.push("--directory", config.downloadDirectory);
         cmd.push("--", downloadUrl);
@@ -301,7 +349,7 @@ ShellRoot {
 
     function matchApps() {
         // A shell command, media download, or arithmetic query stays in the bar with no result rows.
-        if (shellMode || downloadMode || (!menuMode && (/^\s*\d/.test(input.text) || calculate(input.text) !== null))) {
+        if (shellMode || downloadMode || (!menuMode && (/^\s*\d/.test(input.text) || calcResult !== null))) {
             results = [];
             selected = 0;
             selectionExplicit = false;
@@ -309,32 +357,32 @@ ShellRoot {
         }
         // A row picked with the keys or pointer stays selected if it is still listed.
         let previous = selectionExplicit && selected >= 0 && selected < results.length ? results[selected].id : "";
-        results = searchApplications(input.text).map(entry => ({id: entry.id, title: entry.name, kind: "app",
-                                                                 icon: entry.icon, entry: entry}));
-        let same = results.findIndex(result => result.id === previous);
+        results = searchApplications(input.text);
+        let same = previous ? results.findIndex(result => result.id === previous) : -1;
         selected = Math.max(0, same);
         selectionExplicit = same >= 0;
     }
 
     function launch(entry) {
-        if (config.historyEnabled) {
-            let history = RofiSearch.recordDrunLaunch(drunCache.text(), entry.id, config.historySize);
-            drunCache.setText(history);
-            drunHistory = RofiSearch.parseDrunHistory(history);
-        }
         hidePanel();
         // launch.sh starts the app in its own systemd unit, with the session's
         // environment rather than Quickshell's, and in a terminal if it asks for one.
         let options = entry.runInTerminal ? ["--terminal"] : [];
         if (entry.workingDirectory)
             options.push("--directory", entry.workingDirectory);
-        Quickshell.execDetached([directory + "/launch.sh", "--run", ...options, "--", ...Array.from(entry.command)]);
+        Quickshell.execDetached([launcherBin, "--run", ...options, "--", ...Array.from(entry.command)]);
+        if (config.historyEnabled) {
+            let history = RofiSearch.recordDrunLaunch(drunCacheText, entry.id, config.historySize);
+            drunCacheText = history;
+            drunHistory = RofiSearch.parseDrunHistory(history);
+            drunCache.setText(history);
+        }
     }
 
     function runShell(command) {
         hidePanel();
         // Like an app, in its own systemd unit with the session's environment.
-        Quickshell.execDetached([directory + "/launch.sh", "--run", "--", "sh", "-c", command]);
+        Quickshell.execDetached([launcherBin, "--run", "--", "sh", "-c", command]);
     }
 
     // The screen the panel opens on: the focused monitor's, once Hyprland has told us it.
@@ -350,9 +398,6 @@ ShellRoot {
     }
 
     function showPanel() {
-        config.refresh();
-        theme.refresh();
-        probeYtdlp();
         escapeHeld = false;
         escapeTimer.stop();
         if (menuMode) {
@@ -383,6 +428,12 @@ ShellRoot {
         panel.fade = 1;
         opened = true;
         focusTimer.restart();
+        // Refresh config/theme asynchronously after presenting the frame so open has zero I/O stall.
+        Qt.callLater(() => {
+            config.refresh();
+            theme.refresh();
+            probeYtdlp(false);
+        });
     }
 
     function releaseEscape() {
@@ -443,6 +494,7 @@ ShellRoot {
             pendingMenu = {entries: entries, result: result};
             preloadEntries = entries.slice(0, config.rows);
             pendingSince = Date.now();
+            Qt.callLater(checkPendingMenuReady);
             return;
         }
         openMenu(entries, result);
@@ -466,6 +518,18 @@ ShellRoot {
         menuHeld = fresh && menuEntries.slice(0, config.rows).some(entry => entry.image);
         menuHeldSince = Date.now();
         navigation.forceActiveFocus();
+        if (menuHeld)
+            Qt.callLater(checkMenuReady);
+    }
+
+    function checkMenuReady() {
+        if (menuHeld && !thumbnailsPending())
+            releaseMenu();
+    }
+
+    function checkPendingMenuReady() {
+        if (pendingMenu !== null && !preloading())
+            applyPendingMenu();
     }
 
     function applyPendingMenu() {
@@ -501,7 +565,7 @@ ShellRoot {
     function thumbnailsPending() {
         for (let i = 0; i < rows.count; ++i) {
             let row = rows.itemAt(i);
-            if (row && row.thumbnailPending)
+            if (row && row.active && row.thumbnailPending)
                 return true;
         }
         return false;
@@ -518,26 +582,32 @@ ShellRoot {
     // three of lowercase, uppercase, digits and symbols. Anything made only of words (a repo name like
     // "user/some-repo", a file name with an extension, a hyphenated phrase) or shaped like a URL, path or address is not.
     function looksLikePassword(text) {
-        if (!/^\S{8,64}$/.test(text) || !/\d/.test(text) || text.includes("/") || /^[~.]|@.+\.[a-z]{2,}$|\.[a-z]{2,4}$/i.test(text))
+        if (!rePasswordShape.test(text) || !reCalcDigit.test(text) || text.indexOf("/") !== -1 || rePasswordSkip.test(text))
             return false;
-        let classes = [/[a-z]/, /[A-Z]/, /\d/, /[^a-zA-Z\d]/].filter(pattern => pattern.test(text)).length;
+        let classes = 1; // digit already matched
+        if (rePasswordLower.test(text)) classes++;
+        if (rePasswordUpper.test(text)) classes++;
+        if (rePasswordSymbol.test(text)) classes++;
         return classes >= 3;
     }
 
     // Like rofi -display-columns 2, a line shows the column after its first
     // tab, so cliphist's "id<TAB>preview" lines show just the preview.
     function menuEntry(line, images) {
-        let columns = line.split("\t");
-        let title = columns.length > 1 ? columns[1] : line;
+        let tabAt = line.indexOf("\t");
+        let secondTab = tabAt >= 0 ? line.indexOf("\t", tabAt + 1) : -1;
+        let col0 = tabAt >= 0 ? line.slice(0, tabAt) : line;
+        let title = tabAt >= 0 ? (secondTab >= 0 ? line.slice(tabAt + 1, secondTab) : line.slice(tabAt + 1)) : line;
         // cliphist lists a copied image as "id<TAB>[[ binary data 2 MiB png 1920x1080 ]]".
         // launch.sh decodes it into the images folder, in a file named by its id.
-        let image = columns.length === 2 && /^\d+$/.test(columns[0]) && /^\[\[ binary data .* \d+x\d+ \]\]$/.test(title);
+        let image = tabAt > 0 && secondTab === -1 && reDigitsOnly.test(col0) && reCliphistImage.test(title);
         // It is listed as "Image 2 MiB"; the line itself still goes back to launch.sh unchanged.
-        let size = image && /^\[\[ binary data (.*) \S+ \d+x\d+ \]\]$/.exec(title);
+        let size = image ? reCliphistSize.exec(title) : null;
         // A password is listed as round dots, one per character up to 12; the line still goes back unchanged.
-        let hidden = !image && looksLikePassword(title.trim());
-        return {title: hidden ? "" : size ? "Image " + size[1] : title, dots: hidden ? Math.min(12, title.trim().length) : 0, kind: "line", line: line, icon: image ? "image-x-generic" : "text-x-generic",
-                image: image && images ? fileUrl(images + "/" + columns[0]) : ""};
+        let trimmedTitle = image ? "" : title.trim();
+        let hidden = !image && looksLikePassword(trimmedTitle);
+        return {title: hidden ? "" : size ? "Image " + size[1] : title, dots: hidden ? Math.min(12, trimmedTitle.length) : 0, kind: "line", line: line, icon: image ? "image-x-generic" : "text-x-generic",
+                image: image && images ? fileUrl(images + "/" + col0) : ""};
     }
 
     // Tells launch.sh which line was picked, once; null cancels the menu.
@@ -561,7 +631,7 @@ ShellRoot {
             if (!draggingVideo && downloadState === "ready" && downloadFile) {
                 let file = downloadFile;
                 hidePanel();
-                Quickshell.execDetached([directory + "/launch.sh", "--run", "--", "xdg-open", file]);
+                Quickshell.execDetached([launcherBin, "--run", "--", "xdg-open", file]);
             }
             return;
         }
@@ -580,9 +650,17 @@ ShellRoot {
     }
 
     function iconUrl(result) {
+        if (!result)
+            return "";
         let fallback = result.kind === "app" ? "application-x-executable" : "text-x-generic";
         let icon = result.icon || fallback;
-        return icon.startsWith("/") ? fileUrl(icon) : Quickshell.iconPath(icon, fallback);
+        let key = icon + "\x00" + fallback;
+        let cached = iconUrlCache[key];
+        if (cached !== undefined)
+            return cached;
+        let url = icon.startsWith("/") ? fileUrl(icon) : Quickshell.iconPath(icon, fallback);
+        iconUrlCache[key] = url;
+        return url;
     }
 
     function selectResult(index) {
@@ -599,9 +677,74 @@ ShellRoot {
             selectResult(index);
     }
 
+    function handleShowMenu(linesPath, resultPath, imagesPath) {
+        if (root.opened && root.menuMode) {
+            // Asking for a menu while one is open closes it, as its keybind toggles it. The
+            // request is cancelled too, so its launch.sh exits instead of waiting for a pick.
+            let cancelled = menuFile.createObject(root, {path: resultPath, preload: false});
+            cancelled.setText("cancelled\n");
+            cancelled.destroy();
+            root.hidePanel();
+            return Quickshell.processId;
+        }
+        let file = menuFile.createObject(root, {path: linesPath});
+        let lines = file.text().split(/\r?\n/);
+        file.destroy();
+        // The final line break does not start another line.
+        if (lines[lines.length - 1] === "")
+            lines.pop();
+        root.showMenu(lines, resultPath, imagesPath);
+        return Quickshell.processId;
+    }
+
+    function dispatchFastCtl(line) {
+        if (line === "toggle") {
+            if (root.opened) root.hidePanel(); else root.showPanel();
+        } else if (line === "present") {
+            root.showPanel();
+        } else if (line === "hide") {
+            root.hidePanel();
+        } else if (line === "quit") {
+            Qt.quit();
+        } else if (line.startsWith("menu\t")) {
+            let parts = line.split("\t");
+            if (parts.length >= 4)
+                root.handleShowMenu(parts[1], parts[2], parts[3]);
+        }
+    }
+
+    // Fast inotify control channel written by launch.sh to bypass ~32 ms qs ipc startup.
+    FileView {
+        id: fastCtl
+        path: root.ctlPath
+        watchChanges: false
+        blockLoading: false
+        blockWrites: true
+        atomicWrites: false
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: {
+            let lines = text().split("\n");
+            let complete = lines.length - 1;
+            for (let i = root.ctlSeenLines; i < complete; i++) {
+                let line = lines[i];
+                if (line.length > 0)
+                    root.dispatchFastCtl(line);
+            }
+            if (complete > root.ctlSeenLines)
+                root.ctlSeenLines = complete;
+        }
+    }
+
     Component.onCompleted: {
-        drunHistory = RofiSearch.parseDrunHistory(drunCache.text());
-        probeYtdlp();
+        drunCacheText = drunCache.text();
+        drunHistory = RofiSearch.parseDrunHistory(drunCacheText);
+        drunCache.blockLoading = false;
+        if (ctlPath) {
+            fastCtl.setText("ready\t" + Quickshell.processId + "\n");
+            fastCtl.watchChanges = true;
+        }
+        probeYtdlp(true);
         chooseScreen();
         if (opened) {
             presence.value = 0;
@@ -721,23 +864,7 @@ ShellRoot {
         // Returns this process ID, which launch.sh watches in case the
         // instance stops before answering.
         function showMenu(linesPath: string, resultPath: string, imagesPath: string): int {
-            if (root.opened && root.menuMode) {
-                // Asking for a menu while one is open closes it, as its keybind toggles it. The
-                // request is cancelled too, so its launch.sh exits instead of waiting for a pick.
-                let cancelled = menuFile.createObject(root, {path: resultPath, preload: false});
-                cancelled.setText("cancelled\n");
-                cancelled.destroy();
-                root.hidePanel();
-                return Quickshell.processId;
-            }
-            let file = menuFile.createObject(root, {path: linesPath});
-            let lines = file.text().split(/\r?\n/);
-            file.destroy();
-            // The final line break does not start another line.
-            if (lines[lines.length - 1] === "")
-                lines.pop();
-            root.showMenu(lines, resultPath, imagesPath);
-            return Quickshell.processId;
+            return root.handleShowMenu(linesPath, resultPath, imagesPath);
         }
         function state(): string {
             return JSON.stringify({visible: root.opened, query: input.text, apps: root.applications.length,
@@ -763,19 +890,19 @@ ShellRoot {
         }
     }
 
-    // Releases a held menu once its thumbnails are loaded, or after 300 ms, so a huge image cannot hold it up.
+    // Fallback timeout if a huge image takes too long; normal release happens immediately on Image.Ready.
     Timer {
-        interval: 16
-        repeat: true
+        interval: 300
+        repeat: false
         running: root.menuHeld
-        onTriggered: if (Date.now() - root.menuHeldSince > 300 || !root.thumbnailsPending()) root.releaseMenu()
+        onTriggered: if (root.menuHeld) root.releaseMenu()
     }
 
     Timer {
-        interval: 16
-        repeat: true
+        interval: 300
+        repeat: false
         running: root.pendingMenu !== null
-        onTriggered: if (Date.now() - root.pendingSince > 300 || !root.preloading()) root.applyPendingMenu()
+        onTriggered: if (root.pendingMenu !== null) root.applyPendingMenu()
     }
 
     // Nix may replace a config or palette symlink without changing the watched target.
@@ -907,6 +1034,10 @@ ShellRoot {
                     sourceSize.height: 46
                     fillMode: Image.PreserveAspectCrop
                     asynchronous: true
+                    onStatusChanged: {
+                        if (root.pendingMenu !== null && (status === Image.Ready || status === Image.Error))
+                            root.checkPendingMenuReady();
+                    }
                 }
             }
         }
@@ -1172,7 +1303,7 @@ ShellRoot {
 
                 // The result of an arithmetic query, in gray after the typed text.
                 Text {
-                    readonly property var value: root.menuMode || root.shellMode || root.downloadMode ? null : root.calculate(input.text)
+                    readonly property var value: root.calcResult
                     x: input.x + input.leftPadding + input.contentWidth + 10
                     y: (searchRow.height - height) / 2
                     width: Math.max(0, input.x + input.width - x)
@@ -1659,6 +1790,7 @@ ShellRoot {
             }
 
             Item {
+                id: rowsContainer
                 x: 8
                 y: root.searchHeight + 8
                 width: parent.width - 16
@@ -1666,6 +1798,10 @@ ShellRoot {
                 height: Math.max(0, card.height - y - 8)
                 clip: true
                 visible: root.results.length > 0
+                // Fixed cyclic viewport pool: only (config.rows + 2) delegates ever exist,
+                // eliminating per-keystroke QML object churn and off-screen per-frame bindings.
+                readonly property int poolSize: config.rows + 2
+                readonly property int firstVisibleRow: Math.max(0, Math.floor(scroll.value / 62))
 
                 // The wheel scrolls a long list a row per notch and leaves the selection where
                 // it is, so the highlight scrolls away with its row.
@@ -1694,22 +1830,31 @@ ShellRoot {
 
                 Repeater {
                     id: rows
-                    model: root.results
+                    model: rowsContainer.poolSize
                     delegate: Item {
                         id: resultRow
-                        required property var modelData
                         required property int index
+                        readonly property int rowIndex: {
+                            let base = rowsContainer.firstVisibleRow;
+                            let size = rowsContainer.poolSize;
+                            return base + ((index - (base % size) + size) % size);
+                        }
+                        readonly property bool active: rowIndex < root.results.length
+                        readonly property var modelData: active ? root.results[rowIndex] : null
+                        readonly property string imageSource: modelData && modelData.image ? modelData.image : ""
                         // 1 under the highlight, 0 a row away, so the name brightens as it arrives.
-                        readonly property real lit: Math.max(0, 1 - Math.abs(selection.value - index * 62) / height)
+                        readonly property real lit: active ? Math.max(0, 1 - Math.abs(selection.value - rowIndex * 62) / height) : 0
                         // In the rows shown, or scrolling into them.
-                        readonly property bool inView: y + height > 0 && y < config.rows * 62
-                        readonly property real createdAt: Date.now()
+                        readonly property bool inView: active && y + height > 0 && y < config.rows * 62
+                        property real boundAt: 0
+                        onImageSourceChanged: boundAt = Date.now()
                         // A copied image that could not be loaded, so the row shows its icon instead.
-                        readonly property bool imageFailed: Boolean(modelData.image) && thumbnail.item !== null && thumbnail.item.failed
+                        readonly property bool imageFailed: imageSource.length > 0 && thumbnail.item !== null && thumbnail.item.failed
                         // A copied image shown here that has not finished loading.
-                        readonly property bool thumbnailPending: Boolean(modelData.image) && inView
+                        readonly property bool thumbnailPending: imageSource.length > 0 && inView
                             && !(thumbnail.item && thumbnail.item.settled)
-                        y: index * 62 - scroll.value
+                        visible: active
+                        y: rowIndex * 62 - scroll.value
                         width: card.width - 16
                         height: 62
 
@@ -1717,15 +1862,13 @@ ShellRoot {
                             id: resultIcon
                             x: 16; y: 14
                             width: 32; height: 32
-                            // One letter can match dozens of apps. Loading all their icons at once,
-                            // on the UI thread, held up typing, for about 400 ms after a fresh start.
                             source: resultRow.inView && showing ? root.iconUrl(resultRow.modelData) : ""
                             sourceSize.width: 32
                             sourceSize.height: 32
                             fillMode: Image.PreserveAspectFit
                             asynchronous: true
                             // A copied image shows only its thumbnail, with no placeholder icon while it loads.
-                            readonly property bool showing: !Boolean(resultRow.modelData.image) || resultRow.imageFailed
+                            readonly property bool showing: resultRow.active && (resultRow.imageSource.length === 0 || resultRow.imageFailed)
                             visible: showing
                         }
 
@@ -1737,7 +1880,7 @@ ShellRoot {
                             visible: resultIcon.visible && resultIcon.status === Image.Error
                             Text {
                                 anchors.centerIn: parent
-                                text: resultRow.modelData.kind === "app" ? "⌘" : "≡"
+                                text: resultRow.modelData && resultRow.modelData.kind === "app" ? "⌘" : "≡"
                                 renderType: Text.NativeRendering
                                 font.pixelSize: 15
                                 color: theme.base05
@@ -1751,16 +1894,20 @@ ShellRoot {
                             readonly property bool ready: item !== null && item.ready
                             x: 8; y: 8
                             width: 46; height: 46
-                            active: Boolean(resultRow.modelData.image)
+                            active: resultRow.imageSource.length > 0
                             opacity: 0
                             visible: opacity > 0
+                            onLoaded: {
+                                if (root.menuHeld && item && item.settled)
+                                    root.checkMenuReady();
+                            }
                             // One that is there as its row is built, from the cache, shows at once.
                             // One that loads fades in.
                             onReadyChanged: {
                                 fadeIn.stop();
                                 if (!ready)
                                     opacity = 0;
-                                else if (Date.now() - resultRow.createdAt < 30)
+                                else if (Date.now() - resultRow.boundAt < 30)
                                     opacity = 1;
                                 else
                                     fadeIn.start();
@@ -1775,11 +1922,15 @@ ShellRoot {
                                 Image {
                                     id: picture
                                     anchors.fill: parent
-                                    source: resultRow.inView ? resultRow.modelData.image : ""
+                                    source: resultRow.inView ? resultRow.imageSource : ""
                                     sourceSize.width: 46
                                     sourceSize.height: 46
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
+                                    onStatusChanged: {
+                                        if (root.menuHeld && (status === Image.Ready || status === Image.Error))
+                                            root.checkMenuReady();
+                                    }
                                 }
                             }
                         }
@@ -1789,12 +1940,12 @@ ShellRoot {
                             x: 64
                             y: (parent.height - height) / 2
                             spacing: Math.round(config.fontSize * 0.3)
-                            visible: Boolean(resultRow.modelData.dots)
+                            visible: Boolean(resultRow.modelData && resultRow.modelData.dots)
                             Repeater {
-                                model: resultRow.modelData.dots || 0
+                                model: resultRow.modelData && resultRow.modelData.dots ? resultRow.modelData.dots : 0
                                 Rectangle {
                                     width: Math.round(config.fontSize * 0.5); height: width; radius: width / 2
-                                    color: Qt.tint(root.titleColor, Qt.alpha(root.selectedTitleColor, resultRow.lit))
+                                    color: resultRow.lit === 0 ? root.titleColor : Qt.tint(root.titleColor, Qt.alpha(root.selectedTitleColor, resultRow.lit))
                                 }
                             }
                         }
@@ -1803,23 +1954,28 @@ ShellRoot {
                             x: 64
                             y: (parent.height - height) / 2
                             width: parent.width - x - 20
-                            text: resultRow.modelData.title
+                            text: resultRow.modelData ? resultRow.modelData.title : ""
                             textFormat: Text.PlainText
                             renderType: Text.NativeRendering
                             elide: Text.ElideRight
                             font.family: root.fontFamily
                             font.pixelSize: config.fontSize
                             font.weight: Font.Medium
-                            color: Qt.tint(root.titleColor, Qt.alpha(root.selectedTitleColor, resultRow.lit))
+                            color: resultRow.lit === 0 ? root.titleColor : Qt.tint(root.titleColor, Qt.alpha(root.selectedTitleColor, resultRow.lit))
                         }
                         MouseArea {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onPositionChanged: mouse => root.hoverResult(resultRow.index, mapToItem(panel.contentItem, mouse.x, mouse.y))
+                            onPositionChanged: mouse => {
+                                if (resultRow.active)
+                                    root.hoverResult(resultRow.rowIndex, mapToItem(panel.contentItem, mouse.x, mouse.y));
+                            }
                             onClicked: {
-                                root.selectResult(resultRow.index);
-                                root.activate();
+                                if (resultRow.active) {
+                                    root.selectResult(resultRow.rowIndex);
+                                    root.activate();
+                                }
                             }
                         }
                     }
