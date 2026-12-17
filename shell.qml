@@ -1006,7 +1006,9 @@ ShellRoot {
 
             Item {
                 id: searchRow
-                width: parent.width
+                // Keep the search icon and text stationary while the card's left/right edges pull in.
+                x: panel.spawnStretch
+                width: panel.openWidth - 32
                 height: 72
                 visible: !root.menuMode
                 // Keep rightReserve constant throughout download mode so text width never shifts mid-swipe.
