@@ -849,7 +849,9 @@ ShellRoot {
         color: "transparent"
         anchors.top: true
         margins.top: Math.min(Math.round(screen.height * config.topOffset), Math.max(0, screen.height - openHeight))
-        readonly property int openWidth: Math.min(config.width, screen.width - 48)
+        readonly property int sidePad: 36
+        readonly property int cardWidth: Math.min(config.width, screen.width - 48) - 32
+        readonly property int openWidth: cardWidth + 2 * sidePad
         // The surface keeps one size while open; only the card inside it animates.
         readonly property int openHeight: Math.min(72 + config.rows * 62 + 16 + 36, screen.height)
         // A closed panel shrinks to a pixel, leaving Hyprland no area to blur behind it.
@@ -958,7 +960,7 @@ ShellRoot {
         }
 
         // Extra horizontal width on each side while opening, shrinking cleanly to 0 without scaling text.
-        readonly property real spawnStretch: root.menuMode ? 0 : 14 * (1 - presence.value)
+        readonly property real spawnStretch: root.menuMode ? 0 : 32 * (1 - presence.value)
 
         // The card's fill and the border Hyprland draws on floating windows (base05 at 0x33
         // alpha, 1 px). Edges that land between pixels shimmer while springs move, so this
@@ -995,9 +997,9 @@ ShellRoot {
 
         Rectangle {
             id: card
-            x: 16 - panel.spawnStretch
+            x: panel.sidePad - panel.spawnStretch
             y: 12
-            width: panel.openWidth - 32 + 2 * panel.spawnStretch
+            width: panel.cardWidth + 2 * panel.spawnStretch
             height: expansion.value
             radius: config.cornerRadius
             color: "transparent"
@@ -1008,7 +1010,7 @@ ShellRoot {
                 id: searchRow
                 // Keep the search icon and text stationary while the card's left/right edges pull in.
                 x: panel.spawnStretch
-                width: panel.openWidth - 32
+                width: panel.cardWidth
                 height: 72
                 visible: !root.menuMode
                 // Keep rightReserve constant throughout download mode so text width never shifts mid-swipe.
