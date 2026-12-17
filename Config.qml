@@ -75,6 +75,13 @@ QtObject {
                "loginctl", "hyprctl", "notify-send", "playerctl", "wpctl", "pactl", "brightnessctl",
                "nmcli", "xdg-open", "wl-copy"];
     }
+    readonly property var shellCommandSet: {
+        let set = {};
+        let list = shellCommands;
+        for (let i = 0; i < list.length; i++)
+            set[list[i]] = true;
+        return set;
+    }
 
     // Where yt-dlp saves downloaded videos; empty uses $XDG_DOWNLOAD_DIR or ~/Downloads.
     readonly property string downloadDirectory: str(section("download").directory, "")

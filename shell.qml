@@ -81,7 +81,7 @@ ShellRoot {
     readonly property bool keepMapped: !(Hyprland.focusedMonitor?.activeWorkspace?.hasFullscreen ?? false)
     readonly property string namespace: Quickshell.env("APPLESEARCH_NAMESPACE") || "aial"
     readonly property string ctlPath: Quickshell.env("APPLESEARCH_CTL")
-    property int ctlSeenLines: 1
+    property int ctlSeenOffset: 0
     readonly property string directory: Quickshell.env("APPLESEARCH_SOURCE_DIR") || decodeURIComponent(Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, ""))
     readonly property string launcherBin: Quickshell.env("APPLESEARCH_BIN") || (directory + "/launch.sh")
     // A menu has no search field, so its lines start at the top of the card.
@@ -92,6 +92,7 @@ ShellRoot {
     // Result names stay dimmer until selected, then move toward white (black on light palettes).
     readonly property color titleColor: Qt.alpha(theme.base05, 0.8)
     readonly property color selectedTitleColor: Qt.tint(theme.base05, theme.dark ? "#80ffffff" : "#80000000")
+    readonly property color fullSelectedTitleColor: Qt.tint(titleColor, selectedTitleColor)
     onOpenedChanged: hoverPosition = null
 
     // Apps are searched as in wave-launcher: the same entries, its port of
@@ -159,22 +160,56 @@ ShellRoot {
     readonly property var reCliphistSize: /^\[\[ binary data (.*) \S+ \d+x\d+ \]\]$/
 
     readonly property var calcResult: menuMode || shellMode || downloadMode ? null : calculate(input.text)
+    readonly property var effectiveSearchOptions: Object.assign({
+        drunHistory: config.historyEnabled ? drunHistory : ({}),
+        useDrunHistory: config.historyEnabled,
+        returnResults: true
+    }, config.searchOptions)
 
     function searchApplications(text) {
         if (text.trim().length === 0)
             return [];
         // rofi-search.js still lets the history order name matches, so it gets none when it is off.
-        return RofiSearch.search(text, preparedApplications, Object.assign({
-            drunHistory: config.historyEnabled ? drunHistory : ({}),
-            useDrunHistory: config.historyEnabled,
-            returnResults: true
-        }, config.searchOptions));
+        return RofiSearch.search(text, preparedApplications, effectiveSearchOptions);
+    }
+
+    function firstWordOf(text) {
+        let len = text.length;
+        for (let i = 0; i < len; i++) {
+            if (text.charCodeAt(i) <= 32)
+                return text.slice(0, i);
+        }
+        return text;
+    }
+
+    function startsWithDigit(text) {
+        let len = text.length;
+        for (let i = 0; i < len; i++) {
+            let c = text.charCodeAt(i);
+            if (c <= 32)
+                continue;
+            return c >= 48 && c <= 57;
+        }
+        return false;
     }
 
     // The value of an arithmetic query like "2+2" or "(3+4)*2^3", shown after it as "=4". Null when
     // the text is not an expression with at least one operator. Parsed by hand rather than eval'd.
     function calculate(text) {
-        if (!text || !reCalcOp.test(text) || !reCalcDigit.test(text))
+        if (!text || text.length < 2)
+            return null;
+        let hasDigit = false;
+        let hasOp = false;
+        for (let i = 0; i < text.length; i++) {
+            let c = text.charCodeAt(i);
+            if (c >= 48 && c <= 57)
+                hasDigit = true;
+            else if (c === 43 || c === 45 || c === 42 || c === 47 || c === 94 || c === 37 || c === 33)
+                hasOp = true;
+            if (hasDigit && hasOp)
+                break;
+        }
+        if (!hasDigit || !hasOp)
             return null;
         let tokens = text.replace(/\s+/g, "").replace(/[×x]/g, "*").replace(/÷/g, "/").replace(/,/g, ".")
                          .match(/\d+\.?\d*|\.\d+|[-+*\/^%!()]|./g);
@@ -245,6 +280,8 @@ ShellRoot {
     }
 
     function extractUrl(text) {
+        if (text.length < 10 || text.indexOf("://") === -1)
+            return "";
         let trimmed = text.trim();
         return reUrl.test(trimmed) ? trimmed : "";
     }
@@ -349,7 +386,7 @@ ShellRoot {
 
     function matchApps() {
         // A shell command, media download, or arithmetic query stays in the bar with no result rows.
-        if (shellMode || downloadMode || (!menuMode && (/^\s*\d/.test(input.text) || calcResult !== null))) {
+        if (shellMode || downloadMode || (!menuMode && (startsWithDigit(input.text) || calcResult !== null))) {
             results = [];
             selected = 0;
             selectionExplicit = false;
@@ -483,9 +520,12 @@ ShellRoot {
 
     // A menu has no search: it lists the lines in their order, so clipboard
     // history stays newest first.
-    function showMenu(lines, result, images) {
+    function showMenu(lines, result, images, imageCache) {
         // The rows are all built at once, so a huge input lists only its first 100 lines.
-        let entries = lines.slice(0, 100).map(line => menuEntry(line, images));
+        let count = Math.min(lines.length, 100);
+        let entries = new Array(count);
+        for (let i = 0; i < count; i++)
+            entries[i] = menuEntry(lines[i], images, imageCache);
         // A newer menu replaces one still waiting to replace the one on screen.
         answerPending();
         if (opened && menuMode && entries.slice(0, config.rows).some(entry => entry.image)) {
@@ -595,7 +635,7 @@ ShellRoot {
 
     // Like rofi -display-columns 2, a line shows the column after its first
     // tab, so cliphist's "id<TAB>preview" lines show just the preview.
-    function menuEntry(line, images) {
+    function menuEntry(line, images, imageCache) {
         let tabAt = line.indexOf("\t");
         let secondTab = tabAt >= 0 ? line.indexOf("\t", tabAt + 1) : -1;
         let col0 = tabAt >= 0 ? line.slice(0, tabAt) : line;
@@ -608,8 +648,18 @@ ShellRoot {
         // A password is listed as round dots, one per character up to 12; the line still goes back unchanged.
         let trimmedTitle = image ? "" : title.trim();
         let hidden = !image && looksLikePassword(trimmedTitle);
+        // Prefer the stable cache path when available so Qt's QPixmapCache hits across menu opens.
+        let imageUrl = "";
+        if (image) {
+            if (imageCache) {
+                let meta = title.slice(15, -3).replace(/[^a-zA-Z0-9_.-]/g, "_");
+                imageUrl = fileUrl(imageCache + "/" + col0 + "-" + meta);
+            } else if (images) {
+                imageUrl = fileUrl(images + "/" + col0);
+            }
+        }
         return {title: hidden ? "" : size ? "Image " + size[1] : title, dots: hidden ? Math.min(12, trimmedTitle.length) : 0, kind: "line", line: line, icon: image ? "image-x-generic" : "text-x-generic",
-                image: image && images ? fileUrl(images + "/" + col0) : ""};
+                image: imageUrl};
     }
 
     // Tells launch.sh which line was picked, once; null cancels the menu.
@@ -679,7 +729,25 @@ ShellRoot {
             selectResult(index);
     }
 
-    function handleShowMenu(linesPath, resultPath, imagesPath) {
+    function readFirstLines(text, maxLines) {
+        let lines = [];
+        let start = 0;
+        let len = text.length;
+        while (start < len && lines.length < maxLines) {
+            let nl = text.indexOf("\n", start);
+            if (nl === -1) {
+                let end = len > start && text.charCodeAt(len - 1) === 13 ? len - 1 : len;
+                lines.push(text.slice(start, end));
+                break;
+            }
+            let end = nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+            lines.push(text.slice(start, end));
+            start = nl + 1;
+        }
+        return lines;
+    }
+
+    function handleShowMenu(linesPath, resultPath, imagesPath, imageCachePath) {
         if (root.opened && root.menuMode) {
             // Asking for a menu while one is open closes it, as its keybind toggles it. The
             // request is cancelled too, so its launch.sh exits instead of waiting for a pick.
@@ -690,12 +758,9 @@ ShellRoot {
             return Quickshell.processId;
         }
         let file = menuFile.createObject(root, {path: linesPath});
-        let lines = file.text().split(/\r?\n/);
+        let lines = root.readFirstLines(file.text(), 100);
         file.destroy();
-        // The final line break does not start another line.
-        if (lines[lines.length - 1] === "")
-            lines.pop();
-        root.showMenu(lines, resultPath, imagesPath);
+        root.showMenu(lines, resultPath, imagesPath, imageCachePath || "");
         return Quickshell.processId;
     }
 
@@ -711,30 +776,36 @@ ShellRoot {
         } else if (line.startsWith("menu\t")) {
             let parts = line.split("\t");
             if (parts.length >= 4)
-                root.handleShowMenu(parts[1], parts[2], parts[3]);
+                root.handleShowMenu(parts[1], parts[2], parts[3], parts[4] || "");
         }
     }
 
-    // Fast inotify control channel written by launch.sh to bypass ~32 ms qs ipc startup.
+    // Fast inotify control channel written by aial/launch.sh to bypass ~32 ms qs ipc startup.
     FileView {
         id: fastCtl
         path: root.ctlPath
         watchChanges: false
-        blockLoading: false
+        blockLoading: true
+        blockAllReads: true
         blockWrites: true
         atomicWrites: false
         printErrors: false
         onFileChanged: reload()
         onLoaded: {
-            let lines = text().split("\n");
-            let complete = lines.length - 1;
-            for (let i = root.ctlSeenLines; i < complete; i++) {
-                let line = lines[i];
+            let content = text();
+            if (content.length <= root.ctlSeenOffset)
+                return;
+            let pos = root.ctlSeenOffset;
+            while (pos < content.length) {
+                let nl = content.indexOf("\n", pos);
+                if (nl === -1)
+                    break;
+                let line = content.slice(pos, nl);
+                pos = nl + 1;
                 if (line.length > 0)
                     root.dispatchFastCtl(line);
             }
-            if (complete > root.ctlSeenLines)
-                root.ctlSeenLines = complete;
+            root.ctlSeenOffset = pos;
         }
     }
 
@@ -743,7 +814,9 @@ ShellRoot {
         drunHistory = RofiSearch.parseDrunHistory(drunCacheText);
         drunCache.blockLoading = false;
         if (ctlPath) {
-            fastCtl.setText("ready\t" + Quickshell.processId + "\n");
+            let header = "ready\t" + Quickshell.processId + "\n";
+            root.ctlSeenOffset = header.length;
+            fastCtl.setText(header);
             fastCtl.watchChanges = true;
         }
         probeYtdlp(true);
@@ -1352,11 +1425,10 @@ ShellRoot {
                         }
                         // A mode turned on with ! stays on whatever is typed.
                         if (!root.menuMode && (!root.shellMode || root.shellDetected)) {
-                            root.shellDetected = config.shellCommands.indexOf(text.split(/\s/)[0]) >= 0;
+                            root.shellDetected = Boolean(config.shellCommandSet[root.firstWordOf(text)]);
                             root.shellMode = root.shellDetected;
                         }
                         root.updateDownload(text);
-                        root.selected = 0;
                         root.selectionExplicit = false;
                         root.hoverPosition = null;
                         root.matchApps();
@@ -1846,6 +1918,9 @@ ShellRoot {
                         readonly property string imageSource: modelData && modelData.image ? modelData.image : ""
                         // 1 under the highlight, 0 a row away, so the name brightens as it arrives.
                         readonly property real lit: active ? Math.max(0, 1 - Math.abs(selection.value - rowIndex * 62) / height) : 0
+                        readonly property color textColor: lit <= 0 ? root.titleColor
+                            : lit >= 1 ? root.fullSelectedTitleColor
+                            : Qt.tint(root.titleColor, Qt.alpha(root.selectedTitleColor, lit))
                         // In the rows shown, or scrolling into them.
                         readonly property bool inView: active && y + height > 0 && y < config.rows * 62
                         property real boundAt: 0
@@ -1947,7 +2022,7 @@ ShellRoot {
                                 model: resultRow.modelData && resultRow.modelData.dots ? resultRow.modelData.dots : 0
                                 Rectangle {
                                     width: Math.round(config.fontSize * 0.5); height: width; radius: width / 2
-                                    color: resultRow.lit === 0 ? root.titleColor : Qt.tint(root.titleColor, Qt.alpha(root.selectedTitleColor, resultRow.lit))
+                                    color: resultRow.textColor
                                 }
                             }
                         }
@@ -1963,7 +2038,7 @@ ShellRoot {
                             font.family: root.fontFamily
                             font.pixelSize: config.fontSize
                             font.weight: Font.Medium
-                            color: resultRow.lit === 0 ? root.titleColor : Qt.tint(root.titleColor, Qt.alpha(root.selectedTitleColor, resultRow.lit))
+                            color: resultRow.textColor
                         }
                         MouseArea {
                             anchors.fill: parent
