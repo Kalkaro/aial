@@ -93,6 +93,7 @@ let
       };
       history.enable = false;
       shell.commands = [ "reboot" ];
+      download.directory = "~/Videos";
       service.enable = false;
       hyprlandKeybind = "SUPER, SPACE";
       hyprlandClipboardKeybind = "SUPER, V";
@@ -233,6 +234,7 @@ let
           size = 25;
         };
         shell.commands = [ "reboot" ];
+        download.directory = "~/Videos";
       }
     ) "customized: ${builtins.toJSON (configOf customized)}")
     (lib.assertMsg (!(customized.systemd.user.services ? aial)) "the service can be turned off")

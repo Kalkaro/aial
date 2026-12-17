@@ -60,8 +60,178 @@ start_app() {
     exec setsid -f "$@" </dev/null >/dev/null 2>&1
 }
 
+# Downloads a single media URL with the user's yt-dlp into a temporary staging
+# folder, then moves the finished video into ~/Downloads (or --directory DIR)
+# while keeping any thumbnail in $XDG_RUNTIME_DIR. Emits structured AIAL_* lines
+# on stdout and exits 3 when yt-dlp has no extractor for the URL.
+download_media() {
+    local target_dir="" url=""
+    while (( $# )); do
+        case "$1" in
+            --directory)
+                target_dir="${2:-}"
+                shift
+                ;;
+            --)
+                shift
+                url="${1:-}"
+                break
+                ;;
+            *)
+                url="$1"
+                ;;
+        esac
+        shift || break
+    done
+    if [[ -z "$url" ]]; then
+        printf 'No URL to download\n' >&2
+        exit 2
+    fi
+    local ytdlp_bin
+    ytdlp_bin="$(command -v yt-dlp || true)"
+    if [[ -z "$ytdlp_bin" ]]; then
+        printf 'yt-dlp is not installed\n' >&2
+        exit 127
+    fi
+
+    if [[ -z "$target_dir" ]]; then
+        target_dir="${XDG_DOWNLOAD_DIR:-$HOME/Downloads}"
+    elif [[ "$target_dir" == "~" ]]; then
+        target_dir="$HOME"
+    elif [[ "$target_dir" == "~/"* ]]; then
+        target_dir="$HOME/${target_dir#"~/"}"
+    fi
+    mkdir -p "$target_dir"
+
+    local stage_root="${XDG_RUNTIME_DIR:-/tmp}/applesearch"
+    mkdir -p -m 700 "$stage_root"
+    # Keep at most 20 recent preview thumbnails in tmpfs.
+    local old_thumbs=()
+    mapfile -t old_thumbs < <(ls -1dt -- "$stage_root"/thumb-* 2>/dev/null | tail -n +21 || true)
+    if (( ${#old_thumbs[@]} )); then
+        rm -f -- "${old_thumbs[@]}"
+    fi
+
+    local dl_dir err_file path_file meta_file yt_pid=""
+    dl_dir="$(mktemp -d "$stage_root/dl-XXXXXX")"
+    err_file="$dl_dir/.stderr"
+    path_file="$dl_dir/.filepath"
+    meta_file="$dl_dir/.meta"
+    cleanup_download() {
+        if [[ -n "$yt_pid" ]]; then
+            kill "$yt_pid" 2>/dev/null || true
+            wait "$yt_pid" 2>/dev/null || true
+        fi
+        rm -rf -- "$dl_dir"
+    }
+    trap 'cleanup_download; exit 130' HUP INT TERM
+
+    local extra_args=()
+    # Convert thumbnails to JPEG (which Qt reads without a WebP plugin) only when ffmpeg is available.
+    if command -v ffmpeg >/dev/null 2>&1 || head -c 8192 -- "$ytdlp_bin" 2>/dev/null | grep -q 'ffmpeg'; then
+        extra_args+=(--convert-thumbnails jpg)
+    fi
+
+    local rc=0
+    "$ytdlp_bin" \
+        --ies "all,-generic" \
+        --no-playlist \
+        --playlist-items 1 \
+        --no-simulate \
+        --progress \
+        --progress-delta 0.15 \
+        --newline \
+        --no-warnings \
+        --write-thumbnail \
+        "${extra_args[@]}" \
+        -S "ext:mp4:m4a" \
+        -o "$dl_dir/%(title).80B.%(ext)s" \
+        --progress-template "download:AIAL_PROGRESS %(progress._percent_str)s" \
+        --progress-template "postprocess:AIAL_PROGRESS merging" \
+        --print $'before_dl:AIAL_META %(extractor_key)s\t%(uploader)s\t%(title)s' \
+        --print-to-file $'before_dl:%(extractor_key)s\t%(uploader)s\t%(title)s' "$meta_file" \
+        --print-to-file "after_move:%(filepath)s" "$path_file" \
+        -- "$url" 2> "$err_file" &
+    yt_pid=$!
+    wait "$yt_pid" || rc=$?
+    yt_pid=""
+
+    if (( rc != 0 )); then
+        local unsupported=0
+        if grep -q 'Unsupported URL' "$err_file" 2>/dev/null; then
+            unsupported=1
+        fi
+        cat "$err_file" >&2 2>/dev/null || true
+        rm -rf -- "$dl_dir"
+        (( unsupported )) && exit 3
+        exit "$rc"
+    fi
+
+    local video_file=""
+    [[ -f "$path_file" ]] && IFS= read -r video_file < "$path_file" || true
+    if [[ -z "$video_file" || ! -f "$video_file" ]]; then
+        rm -rf -- "$dl_dir"
+        exit 1
+    fi
+
+    local extractor="" uploader="" raw_title=""
+    if [[ -f "$meta_file" ]]; then
+        IFS=$'\t' read -r extractor uploader raw_title < "$meta_file" || true
+    fi
+
+    local base_name="${video_file##*/}"
+    local ext="" stem="$base_name"
+    if [[ "$base_name" == *.* ]]; then
+        ext=".${base_name##*.}"
+        stem="${base_name%.*}"
+    fi
+    # Strip "Poster Name - " from X.com / Twitter filenames so only the post text remains.
+    local lower_ext_key="${extractor,,}" lower_url="${url,,}"
+    if [[ "$lower_ext_key" == twitter* || "$lower_url" =~ ^https?://([^/]*\.)?(x|twitter|vxtwitter|fxtwitter|fixupx)\.com/ ]]; then
+        local stripped=""
+        if [[ -n "$uploader" && "$stem" == "$uploader - "* ]]; then
+            stripped="${stem#"$uploader - "}"
+        elif [[ "$stem" == *" - "* ]]; then
+            stripped="${stem#* - }"
+        fi
+        stripped="${stripped#"${stripped%%[![:space:]]*}"}"
+        if [[ -n "$stripped" ]]; then
+            stem="$stripped"
+        fi
+    fi
+
+    local dest="$target_dir/$stem$ext"
+    local n=2
+    while [[ -e "$dest" ]]; do
+        dest="$target_dir/$stem ($n)$ext"
+        (( n++ ))
+    done
+    mv -- "$video_file" "$dest"
+
+    # Keep a Qt-readable thumbnail in tmpfs so the user's download folder stays clean.
+    local candidate thumb="" lower=""
+    for candidate in "$dl_dir"/*; do
+        [[ -f "$candidate" ]] || continue
+        lower="${candidate,,}"
+        case "$lower" in
+            *.jpg|*.jpeg|*.png|*.gif|*.bmp)
+                local thumb_ext="${candidate##*.}"
+                thumb="$stage_root/thumb-${dl_dir##*dl-}.$thumb_ext"
+                mv -- "$candidate" "$thumb"
+                break
+                ;;
+        esac
+    done
+    rm -rf -- "$dl_dir"
+
+    [[ -z "$thumb" ]] || printf 'AIAL_THUMB %s\n' "$thumb"
+    printf 'AIAL_FILE %s\n' "$dest"
+    exit 0
+}
+
 case "${1:-}" in
     --run) shift; start_app "$@" ;;
+    --download) shift; download_media "$@" ;;
 esac
 
 namespace=aial

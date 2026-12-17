@@ -158,6 +158,14 @@ once the first word is no longer one of them. `shell.commands` in the
 `hyprctl`, `notify-send`, `playerctl`, `wpctl`, `pactl`, `brightnessctl`,
 `nmcli`, `xdg-open` and `wl-copy`.
 
+When `yt-dlp` is installed on your `PATH`, pasting a supported media link
+(such as a YouTube or X/Twitter URL) stays in the search bar with no result
+rows, switches the search icon to a download arrow, fades the URL into the
+video's title, and saves the video to `~/Downloads` (or `download.directory` in
+the [settings](#settings)). Once finished, a thumbnail tile appears on the right
+side of the bar so you can drag and drop it directly into other apps or open it
+with Enter. Unsupported URLs quietly step back out of download mode.
+
 ## Clipboard history
 
 Lines piped into the launcher turn the panel into a dmenu-style picker, like
@@ -246,6 +254,7 @@ this file from `programs.aial`, with the same names:
 | `history.enable` | `true` | Recent apps come first, and launches are recorded. |
 | `history.size` | `25` | Apps the history keeps. |
 | `shell.commands` | `["poweroff", "reboot", …]` | Words that make the query a shell command, as `!` does. `[]` turns this off. |
+| `download.directory` | `$XDG_DOWNLOAD_DIR` or `~/Downloads` | Where `yt-dlp` saves downloaded videos. |
 
 The search defaults are wave-launcher's. The Home Manager options also include:
 

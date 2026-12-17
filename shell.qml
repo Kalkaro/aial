@@ -40,6 +40,25 @@ ShellRoot {
     // A query whose first word is one of config.shellCommands, such as "reboot" or "pkill firefox",
     // turns it on too, keeping the word. It goes off again once the word is no longer one of them.
     property bool shellDetected: false
+    // Enabled automatically when yt-dlp is installed on the user's PATH.
+    property bool ytdlpAvailable: false
+    property string downloadUrl: ""
+    // "", "pending", "downloading", "ready", "unsupported", "error"
+    property string downloadState: ""
+    property real downloadProgress: -1
+    property string downloadTitle: ""
+    property string downloadFile: ""
+    property string downloadThumb: ""
+    property int downloadJobId: 0
+    property var downloadProcess: null
+    // Keeps the ItemGrabResult alive so Drag.imageSource remains valid while dragging.
+    property var downloadDragGrab: null
+    property bool draggingVideo: false
+    property bool grabSuspended: false
+    readonly property bool downloadMode: ytdlpAvailable && !menuMode && !shellMode
+        && downloadUrl.length > 0 && downloadState !== "unsupported"
+    readonly property bool titleShown: downloadMode && downloadTitle.length > 0
+    onTitleShownChanged: if (titleShown) input.selectAll()
     // A menu of copied images opens transparent until the thumbnails in view have loaded, so they
     // are in place when the card appears instead of replacing their icons in front of the user.
     property bool menuHeld: false
@@ -184,10 +203,105 @@ ShellRoot {
         return String(parseFloat(value.toPrecision(12)));
     }
 
+    function extractUrl(text) {
+        let trimmed = text.trim();
+        return /^https?:\/\/[^\s/$.?#].\S*$/i.test(trimmed) ? trimmed : "";
+    }
+
+    function probeYtdlp() {
+        if (!ytdlpProbe.running)
+            ytdlpProbe.running = true;
+    }
+
+    function stopDownloadProcess() {
+        downloadDelay.stop();
+        downloadJobId++;
+        if (downloadProcess) {
+            let proc = downloadProcess;
+            downloadProcess = null;
+            if (proc.running)
+                proc.running = false;
+            else
+                proc.destroy();
+        }
+    }
+
+    function clearDownload() {
+        stopDownloadProcess();
+        downloadUrl = "";
+        downloadState = "";
+        downloadProgress = -1;
+        downloadTitle = "";
+        downloadFile = "";
+        downloadThumb = "";
+        downloadDragGrab = null;
+        draggingVideo = false;
+        grabSuspended = false;
+        grabResumeTimer.stop();
+    }
+
+    function updateDownload(text) {
+        let url = ytdlpAvailable && !menuMode && !shellMode ? extractUrl(text) : "";
+        if (!url) {
+            if (downloadUrl || downloadState)
+                clearDownload();
+            return;
+        }
+        if (url === downloadUrl && (downloadState === "pending" || downloadState === "downloading" || downloadState === "ready"))
+            return;
+        stopDownloadProcess();
+        downloadUrl = url;
+        downloadState = "pending";
+        downloadProgress = -1;
+        downloadTitle = "";
+        downloadFile = "";
+        downloadThumb = "";
+        downloadDragGrab = null;
+        downloadDelay.restart();
+    }
+
+    function cleanDownloadTitle(extractor, uploader, title, url) {
+        let result = (title || "").trim();
+        let lowerExt = (extractor || "").toLowerCase();
+        let isTwitter = lowerExt.startsWith("twitter")
+            || /^https?:\/\/([^/]*\.)?(x|twitter|vxtwitter|fxtwitter|fixupx)\.com\//i.test(url || "");
+        if (isTwitter && result) {
+            let stripped = "";
+            if (uploader && result.startsWith(uploader + " - ")) {
+                stripped = result.slice(uploader.length + 3);
+            } else {
+                let sep = result.indexOf(" - ");
+                if (sep > 0)
+                    stripped = result.slice(sep + 3);
+            }
+            stripped = stripped.replace(/\s+https?:\/\/t\.co\/\S+\s*$/i, "").trim();
+            if (stripped)
+                result = stripped;
+        }
+        return result;
+    }
+
+    function startDownload() {
+        if (!downloadUrl || downloadState !== "pending")
+            return;
+        downloadState = "downloading";
+        downloadProgress = -1;
+        let job = ++downloadJobId;
+        let cmd = [directory + "/launch.sh", "--download"];
+        if (config.downloadDirectory)
+            cmd.push("--directory", config.downloadDirectory);
+        cmd.push("--", downloadUrl);
+        let proc = downloadProcessComponent.createObject(root, {
+            jobId: job,
+            command: cmd
+        });
+        downloadProcess = proc;
+        proc.running = true;
+    }
+
     function matchApps() {
-        // A shell command is the field's text, with no result row to repeat it. A query starting with a
-        // digit, or a calculation like "(1+2)*3", is arithmetic rather than an app, so neither lists apps.
-        if (shellMode || (!menuMode && (/^\s*\d/.test(input.text) || calculate(input.text) !== null))) {
+        // A shell command, media download, or arithmetic query stays in the bar with no result rows.
+        if (shellMode || downloadMode || (!menuMode && (/^\s*\d/.test(input.text) || calculate(input.text) !== null))) {
             results = [];
             selected = 0;
             selectionExplicit = false;
@@ -238,6 +352,7 @@ ShellRoot {
     function showPanel() {
         config.refresh();
         theme.refresh();
+        probeYtdlp();
         escapeHeld = false;
         escapeTimer.stop();
         if (menuMode) {
@@ -252,12 +367,14 @@ ShellRoot {
             matchApps();
         } else {
             chooseScreen();
+            clearDownload();
             shellMode = false;
             shellDetected = false;
             input.text = "";
             results = [];
             selected = 0;
             selectionExplicit = false;
+            presence.velocity = 0;
             presence.value = 0;
         }
         // The field takes the keys as soon as the window has keyboard focus.
@@ -281,6 +398,8 @@ ShellRoot {
         // Hiding without picking a line cancels a menu.
         answerMenu(null);
         answerPending();
+        if (downloadState === "pending" || downloadState === "downloading")
+            clearDownload();
         // Closing with Escape fades the card out at once, while holding keyboard
         // focus until the key is released so it does not leak to the app behind.
         escapeHeld = Boolean(holdEscape);
@@ -291,6 +410,8 @@ ShellRoot {
             escapeTimer.stop();
             grab.active = false;
         }
+        grabSuspended = false;
+        grabResumeTimer.stop();
         opened = false;
         menuHeld = false;
         panel.fade = 0;
@@ -301,6 +422,7 @@ ShellRoot {
     function resetPanel() {
         menuHeld = false;
         menuEntries = [];
+        clearDownload();
         shellMode = false;
         shellDetected = false;
         input.text = "";
@@ -331,6 +453,7 @@ ShellRoot {
         let fresh = !panel.shown;
         // Replaces a search, or a menu still waiting for its answer.
         showPanel();
+        clearDownload();
         shellMode = false;
         shellDetected = false;
         input.text = "";
@@ -434,6 +557,14 @@ ShellRoot {
                 runShell(command);
             return;
         }
+        if (downloadMode) {
+            if (!draggingVideo && downloadState === "ready" && downloadFile) {
+                let file = downloadFile;
+                hidePanel();
+                Quickshell.execDetached([directory + "/launch.sh", "--run", "--", "xdg-open", file]);
+            }
+            return;
+        }
         if (!results.length || selected < 0 || selected >= results.length)
             return;
         if (menuMode) {
@@ -470,6 +601,7 @@ ShellRoot {
 
     Component.onCompleted: {
         drunHistory = RofiSearch.parseDrunHistory(drunCache.text());
+        probeYtdlp();
         chooseScreen();
         if (opened) {
             presence.value = 0;
@@ -493,6 +625,85 @@ ShellRoot {
     Component {
         id: menuFile
         FileView { blockLoading: true; blockWrites: true; atomicWrites: true; printErrors: false }
+    }
+
+    Process {
+        id: ytdlpProbe
+        command: ["sh", "-c", "command -v yt-dlp >/dev/null 2>&1"]
+        onExited: exitCode => {
+            let available = exitCode === 0;
+            root.ytdlpAvailable = available;
+            if (available && input.text.length > 0 && !root.downloadUrl) {
+                root.updateDownload(input.text);
+                root.matchApps();
+            } else if (!available && (root.downloadUrl || root.downloadState)) {
+                root.clearDownload();
+                root.matchApps();
+            }
+        }
+    }
+
+    Timer {
+        id: downloadDelay
+        interval: 150
+        onTriggered: root.startDownload()
+    }
+
+    Component {
+        id: downloadProcessComponent
+        Process {
+            id: proc
+            property int jobId: 0
+            stdout: SplitParser {
+                onRead: data => {
+                    if (proc.jobId !== root.downloadJobId)
+                        return;
+                    let line = data.trim();
+                    if (line.startsWith("AIAL_META ")) {
+                        let parts = line.slice(10).split("\t");
+                        let extractor = parts[0] || "";
+                        let uploader = parts[1] || "";
+                        let rawTitle = parts.slice(2).join("\t");
+                        root.downloadTitle = root.cleanDownloadTitle(extractor, uploader, rawTitle, root.downloadUrl);
+                    } else if (line.startsWith("AIAL_TITLE ")) {
+                        root.downloadTitle = root.cleanDownloadTitle("", "", line.slice(11), root.downloadUrl);
+                    } else if (line.startsWith("AIAL_PROGRESS ")) {
+                        let raw = line.slice(14).trim();
+                        if (raw === "merging") {
+                            root.downloadProgress = 1;
+                        } else {
+                            let pct = parseFloat(raw.replace("%", ""));
+                            if (isFinite(pct) && pct >= 0 && pct <= 100)
+                                root.downloadProgress = pct / 100;
+                        }
+                    } else if (line.startsWith("AIAL_THUMB ")) {
+                        root.downloadThumb = line.slice(11).trim();
+                    } else if (line.startsWith("AIAL_FILE ")) {
+                        root.downloadFile = line.slice(10).trim();
+                    }
+                }
+            }
+            onExited: exitCode => {
+                if (root.downloadProcess === proc)
+                    root.downloadProcess = null;
+                if (proc.jobId === root.downloadJobId && root.downloadState === "downloading") {
+                    if (exitCode === 0 && root.downloadFile) {
+                        if (!root.downloadTitle) {
+                            let name = root.downloadFile.split("/").pop() || "";
+                            root.downloadTitle = name.replace(/\.[^.]+$/, "") || name;
+                        }
+                        root.downloadProgress = 1;
+                        root.downloadState = "ready";
+                    } else if (exitCode === 3) {
+                        root.downloadState = "unsupported";
+                        root.matchApps();
+                    } else {
+                        root.downloadState = "error";
+                    }
+                }
+                proc.destroy();
+            }
+        }
     }
 
     IpcHandler {
@@ -534,6 +745,9 @@ ShellRoot {
                                                                          icon: result.icon, line: result.line,
                                                                          image: result.image})),
                                    selected: root.selected, menu: root.menuMode, shell: root.shellMode, scroll: scroll.target,
+                                   download: {available: root.ytdlpAvailable, active: root.downloadMode,
+                                              state: root.downloadState, progress: root.downloadProgress,
+                                              title: root.downloadTitle, file: root.downloadFile, thumb: root.downloadThumb},
                                    height: card.height + 36, surfaceHeight: panel.height,
                                    screen: panel.screen.name, namespace: root.namespace,
                                    font: {family: root.fontFamily, ready: bundledFont.status === FontLoader.Ready},
@@ -544,7 +758,8 @@ ShellRoot {
                                             rows: config.rows, placeholder: config.placeholder,
                                             font: {family: config.fontFamily, size: config.fontSize, searchSize: config.searchFontSize},
                                             search: config.searchOptions,
-                                            history: {enable: config.historyEnabled, size: config.historySize}}});
+                                            history: {enable: config.historyEnabled, size: config.historySize},
+                                            download: {directory: config.downloadDirectory}}});
         }
     }
 
@@ -594,8 +809,20 @@ ShellRoot {
         interval: 30
         onTriggered: {
             (root.menuMode ? navigation : input).forceActiveFocus();
-            if (root.isHyprland)
+            if (root.isHyprland && !panel.videoPressed && !root.draggingVideo) {
+                root.grabSuspended = false;
                 grab.active = true;
+            }
+        }
+    }
+    Timer {
+        id: grabResumeTimer
+        interval: 50
+        onTriggered: {
+            if (root.opened && root.isHyprland && !panel.videoPressed && !root.draggingVideo) {
+                root.grabSuspended = false;
+                grab.active = true;
+            }
         }
     }
     // Fallback in case the Escape release event never arrives, so focus cannot stay held.
@@ -633,14 +860,31 @@ ShellRoot {
         exclusionMode: ExclusionMode.Ignore
         WlrLayershell.namespace: root.namespace
         WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: (root.opened || root.escapeHeld) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+        // Suspend HyprlandFocusGrab only while pressing/dragging the finished video (never on hover)
+        // so moving the mouse never closes the panel, while Wayland start_drag still drops cleanly.
+        readonly property bool videoPressed: videoTile.visible && (videoTilePress.active || videoTitlePress.active)
+        onVideoPressedChanged: {
+            if (!root.opened || !root.isHyprland)
+                return;
+            if (videoPressed) {
+                grabResumeTimer.stop();
+                root.grabSuspended = true;
+                grab.active = false;
+            } else if (!root.draggingVideo) {
+                grabResumeTimer.restart();
+            }
+        }
+        WlrLayershell.keyboardFocus: root.escapeHeld ? WlrKeyboardFocus.Exclusive
+            : !root.opened ? WlrKeyboardFocus.None
+            : (panel.videoPressed || root.draggingVideo) ? WlrKeyboardFocus.OnDemand
+            : WlrKeyboardFocus.Exclusive
 
         HyprlandFocusGrab {
             id: grab
             windows: [panel]
             onCleared: {
                 root.releaseEscape();
-                if (root.opened)
+                if (root.opened && !root.draggingVideo && !root.grabSuspended)
                     root.hidePanel();
             }
         }
@@ -672,12 +916,12 @@ ShellRoot {
             enabled: panel.shown
         }
 
-        // Opening pops the card in from its search row.
+        // Opening expands the card slightly on both left and right edges, then shrinks quickly to normal width.
         Spring {
             id: presence
             target: 1
-            response: 0.32
-            damping: 0.72
+            response: 0.2
+            damping: 1
             precision: 0.002
             enabled: panel.shown
         }
@@ -685,6 +929,15 @@ ShellRoot {
         Spring {
             id: shellIcon
             target: root.shellMode ? 1 : 0
+            response: 0.28
+            damping: 0.8
+            precision: 0.002
+            enabled: panel.shown
+        }
+        // The search icon turns from a magnifying glass into a download arrow for media URLs.
+        Spring {
+            id: downloadIcon
+            target: root.downloadMode ? 1 : 0
             response: 0.28
             damping: 0.8
             precision: 0.002
@@ -704,28 +957,20 @@ ShellRoot {
             enabled: panel.shown
         }
 
-        Scale {
-            id: presenceScale
-            origin.x: card.width / 2
-            origin.y: searchRow.height / 2
-            // A menu holds copied images, which resample and shimmer when scaled, so it only fades in.
-            xScale: root.menuMode ? 1 : 0.9 + 0.1 * presence.value
-            yScale: xScale
-        }
+        // Extra horizontal width on each side while opening, shrinking cleanly to 0 without scaling text.
+        readonly property real spawnStretch: root.menuMode ? 0 : 14 * (1 - presence.value)
 
         // The card's fill and the border Hyprland draws on floating windows (base05 at 0x33
-        // alpha, 1 px). The card scales and grows on springs, and edges that land between
-        // pixels shimmer, so this follows the card's edges snapped to whole device pixels.
+        // alpha, 1 px). Edges that land between pixels shimmer while springs move, so this
+        // follows the card's edges snapped to whole device pixels.
         Item {
             id: shape
             readonly property real ratio: Math.max(1, panel.devicePixelRatio)
-            readonly property real zoom: presenceScale.xScale
             function snap(value) { return Math.round(value * ratio) / ratio; }
-            // The card's edges after presenceScale, which scales about the search row's middle.
-            readonly property real snapLeft: snap(card.x + card.width / 2 * (1 - zoom))
-            readonly property real snapTop: snap(card.y + searchRow.height / 2 * (1 - zoom))
-            readonly property real snapRight: snap(card.x + card.width / 2 * (1 - zoom) + card.width * zoom)
-            readonly property real snapBottom: snap(card.y + searchRow.height / 2 + (card.height - searchRow.height / 2) * zoom)
+            readonly property real snapLeft: snap(card.x)
+            readonly property real snapTop: snap(card.y)
+            readonly property real snapRight: snap(card.x + card.width)
+            readonly property real snapBottom: snap(card.y + card.height)
             x: snapLeft
             y: snapTop
             width: snapRight - snapLeft
@@ -736,12 +981,12 @@ ShellRoot {
             Rectangle {
                 anchors.fill: parent
                 anchors.margins: 1
-                radius: Math.max(0, card.radius * shape.zoom - 1)
+                radius: Math.max(0, card.radius - 1)
                 color: Qt.alpha(theme.base00, config.opacity)
             }
             Rectangle {
                 anchors.fill: parent
-                radius: card.radius * shape.zoom
+                radius: card.radius
                 color: "transparent"
                 border.width: 1
                 border.color: Qt.alpha(theme.base05, config.borderOpacity)
@@ -750,14 +995,13 @@ ShellRoot {
 
         Rectangle {
             id: card
-            x: 16
+            x: 16 - panel.spawnStretch
             y: 12
-            width: panel.openWidth - 32
+            width: panel.openWidth - 32 + 2 * panel.spawnStretch
             height: expansion.value
             radius: config.cornerRadius
             color: "transparent"
-            opacity: root.menuHeld ? 0 : Math.min(1, presence.value * 2) * panel.fade
-            transform: presenceScale
+            opacity: root.menuHeld ? 0 : Math.min(1, presence.value * 2.5) * panel.fade
             clip: true
 
             Item {
@@ -765,6 +1009,33 @@ ShellRoot {
                 width: parent.width
                 height: 72
                 visible: !root.menuMode
+                // Keep rightReserve constant throughout download mode so text width never shifts mid-swipe.
+                readonly property int rightReserve: root.downloadMode ? 96 : 24
+                // Sweeps an invisible empty-space fade left-to-right: dissolves the URL ahead of
+                // the gap and fades the video title in behind it, with no visible bar or cursor.
+                property real titleSwipe: 0
+                readonly property bool titleSwiping: root.titleShown && titleSwipe < 1
+                NumberAnimation {
+                    id: titleSwipeAnim
+                    target: searchRow
+                    property: "titleSwipe"
+                    from: 0
+                    to: 1
+                    duration: 620
+                    easing.type: Easing.InOutCubic
+                }
+                Connections {
+                    target: root
+                    function onTitleShownChanged() {
+                        titleSwipeAnim.stop();
+                        if (root.titleShown && panel.shown) {
+                            searchRow.titleSwipe = 0;
+                            titleSwipeAnim.start();
+                        } else {
+                            searchRow.titleSwipe = root.titleShown ? 1 : 0;
+                        }
+                    }
+                }
 
                 Item {
                     x: 24
@@ -772,12 +1043,13 @@ ShellRoot {
                     width: 23
                     height: 23
                     opacity: 0.65
+                    readonly property real altIcon: Math.min(1, shellIcon.value + downloadIcon.value)
 
                     Item {
                         anchors.fill: parent
-                        opacity: Math.max(0, Math.min(1, 1 - shellIcon.value))
-                        scale: 1 - 0.35 * Math.min(1, shellIcon.value)
-                        rotation: -40 * Math.min(1, shellIcon.value)
+                        opacity: Math.max(0, Math.min(1, 1 - parent.altIcon))
+                        scale: 1 - 0.35 * parent.altIcon
+                        rotation: -40 * parent.altIcon
                         visible: opacity > 0
                         Rectangle {
                             width: 15; height: 15; radius: 8
@@ -827,6 +1099,44 @@ ShellRoot {
                             }
                         }
                     }
+
+                    // A download arrow into a tray, matching the shell prompt's stroke style.
+                    Item {
+                        anchors.fill: parent
+                        opacity: Math.max(0, Math.min(1, downloadIcon.value))
+                        scale: 0.65 + 0.35 * downloadIcon.value
+                        rotation: 40 * (1 - Math.min(1, downloadIcon.value))
+                        visible: opacity > 0
+                        Shape {
+                            anchors.fill: parent
+                            layer.enabled: true
+                            layer.samples: 4
+                            ShapePath {
+                                strokeColor: theme.base05
+                                strokeWidth: 1.7
+                                fillColor: "transparent"
+                                capStyle: ShapePath.RoundCap
+                                joinStyle: ShapePath.RoundJoin
+                                PathPolyline { path: [Qt.point(11.5, 3), Qt.point(11.5, 14.5)] }
+                            }
+                            ShapePath {
+                                strokeColor: theme.base05
+                                strokeWidth: 1.7
+                                fillColor: "transparent"
+                                capStyle: ShapePath.RoundCap
+                                joinStyle: ShapePath.RoundJoin
+                                PathPolyline { path: [Qt.point(7, 10.5), Qt.point(11.5, 15), Qt.point(16, 10.5)] }
+                            }
+                            ShapePath {
+                                strokeColor: theme.base05
+                                strokeWidth: 1.7
+                                fillColor: "transparent"
+                                capStyle: ShapePath.RoundCap
+                                joinStyle: ShapePath.RoundJoin
+                                PathPolyline { path: [Qt.point(3.5, 15.5), Qt.point(3.5, 19), Qt.point(19.5, 19), Qt.point(19.5, 15.5)] }
+                            }
+                        }
+                    }
                 }
 
                 // The empty field's hint, drawn here instead of as the field's placeholderText so it
@@ -845,6 +1155,7 @@ ShellRoot {
                         width: input.width
                         text: modelData.text
                         textFormat: Text.PlainText
+                        renderType: Text.NativeRendering
                         elide: Text.ElideRight
                         font.family: root.fontFamily
                         font.pixelSize: config.searchFontSize
@@ -857,12 +1168,13 @@ ShellRoot {
 
                 // The result of an arithmetic query, in gray after the typed text.
                 Text {
-                    readonly property var value: root.menuMode || root.shellMode ? null : root.calculate(input.text)
+                    readonly property var value: root.menuMode || root.shellMode || root.downloadMode ? null : root.calculate(input.text)
                     x: input.x + input.leftPadding + input.contentWidth + 10
                     y: (searchRow.height - height) / 2
                     width: Math.max(0, input.x + input.width - x)
                     text: "= " + value
                     textFormat: Text.PlainText
+                    renderType: Text.NativeRendering
                     elide: Text.ElideRight
                     font.family: root.fontFamily
                     font.pixelSize: config.searchFontSize
@@ -873,9 +1185,10 @@ ShellRoot {
                 TextField {
                     id: input
                     x: 62
-                    width: parent.width - x - 24
+                    width: Math.max(0, parent.width - x - searchRow.rightReserve)
                     height: parent.height
                     padding: 0
+                    renderType: Text.NativeRendering
                     font.family: root.fontFamily
                     font.pixelSize: config.searchFontSize
                     font.weight: Font.Normal
@@ -884,7 +1197,10 @@ ShellRoot {
                     selectedTextColor: theme.base00
                     background: Item {}
                     focus: true
-                    selectByMouse: true
+                    selectByMouse: !root.titleShown && !overflows
+                    readonly property bool overflows: contentWidth > width
+                    // Hide the raw TextField when eliding long text or running the title swipe.
+                    opacity: (root.titleShown || overflows) ? 0 : 1
                     // The caret waits for the first typed character; the placeholder shows without it.
                     // Gaining focus turns it on, so an empty field turns it straight off again.
                     onCursorVisibleChanged: if (cursorVisible && length === 0) cursorVisible = false
@@ -902,6 +1218,7 @@ ShellRoot {
                             root.shellDetected = config.shellCommands.indexOf(text.split(/\s/)[0]) >= 0;
                             root.shellMode = root.shellDetected;
                         }
+                        root.updateDownload(text);
                         root.selected = 0;
                         root.selectionExplicit = false;
                         root.hoverPosition = null;
@@ -914,6 +1231,368 @@ ShellRoot {
                             root.matchApps();
                             event.accepted = true;
                         }
+                    }
+                }
+
+                // Keep overflowing queries anchored at the left with trailing "..." instead of scrolling.
+                Text {
+                    anchors.fill: input
+                    verticalAlignment: Text.AlignVCenter
+                    text: input.text
+                    textFormat: Text.PlainText
+                    renderType: Text.NativeRendering
+                    elide: Text.ElideRight
+                    font: input.font
+                    color: theme.base05
+                    visible: !root.titleShown && input.overflows
+                }
+
+                // Invisible empty-space fade transition: draws each unmodified string once into a
+                // Canvas (zero kerning jitter) and masks it per-pixel with a destination-in alpha gradient.
+                Item {
+                    id: titleTransition
+                    x: input.x
+                    y: 0
+                    width: input.width
+                    height: parent.height
+                    visible: root.titleShown
+                    clip: true
+
+                    FontMetrics {
+                        id: titleFontMetrics
+                        font: input.font
+                    }
+                    TextMetrics {
+                        id: urlMetrics
+                        font: input.font
+                        elide: Text.ElideRight
+                        elideWidth: Math.max(1, titleTransition.width)
+                        text: root.titleShown ? input.text : ""
+                    }
+                    TextMetrics {
+                        id: titleMetrics
+                        font: input.font
+                        elide: Text.ElideRight
+                        elideWidth: Math.max(1, titleTransition.width)
+                        text: root.downloadTitle
+                    }
+                    readonly property real feather: 90
+                    readonly property real gap: 55
+                    readonly property real span: Math.max(120, Math.min(width, Math.max(urlMetrics.advanceWidth, titleMetrics.advanceWidth)))
+                    readonly property real eatFront: searchRow.titleSwipe * (span + feather * 2 + gap)
+                    readonly property real revealFront: eatFront - feather - gap
+                    readonly property string canvasFont: config.searchFontSize + "px \"" + root.fontFamily.replace(/"/g, "\\\"") + "\""
+                    readonly property real baselineY: Math.floor((height - Math.ceil(titleFontMetrics.height)) / 2)
+                        + Math.floor(titleFontMetrics.ascent)
+
+                    Connections {
+                        target: searchRow
+                        function onTitleSwipeChanged() {
+                            if (searchRow.titleSwiping) {
+                                urlCanvas.requestPaint();
+                                titleCanvas.requestPaint();
+                            }
+                        }
+                    }
+
+                    // Outgoing URL dissolving left-to-right ahead of the empty gap.
+                    Canvas {
+                        id: urlCanvas
+                        anchors.fill: parent
+                        visible: searchRow.titleSwiping
+                        onVisibleChanged: if (visible) requestPaint()
+                        onPaint: {
+                            let ctx = getContext("2d");
+                            ctx.save();
+                            ctx.clearRect(0, 0, width, height);
+                            ctx.font = titleTransition.canvasFont;
+                            ctx.fillStyle = theme.base05.toString();
+                            ctx.textBaseline = "alphabetic";
+                            ctx.fillText(urlMetrics.elidedText, 0, titleTransition.baselineY);
+
+                            ctx.globalCompositeOperation = "destination-in";
+                            let grad = ctx.createLinearGradient(titleTransition.eatFront - titleTransition.feather, 0,
+                                                                titleTransition.eatFront, 0);
+                            grad.addColorStop(0, "rgba(255,255,255,0)");
+                            grad.addColorStop(1, "rgba(255,255,255,1)");
+                            ctx.fillStyle = grad;
+                            ctx.fillRect(0, 0, width, height);
+                            ctx.restore();
+                        }
+                    }
+
+                    // Incoming video title fading in left-to-right behind the empty gap.
+                    Canvas {
+                        id: titleCanvas
+                        anchors.fill: parent
+                        visible: searchRow.titleSwiping
+                        onVisibleChanged: if (visible) requestPaint()
+                        onPaint: {
+                            let ctx = getContext("2d");
+                            ctx.save();
+                            ctx.clearRect(0, 0, width, height);
+                            ctx.font = titleTransition.canvasFont;
+                            ctx.fillStyle = theme.base05.toString();
+                            ctx.textBaseline = "alphabetic";
+                            ctx.fillText(titleMetrics.elidedText, 0, titleTransition.baselineY);
+
+                            ctx.globalCompositeOperation = "destination-in";
+                            let grad = ctx.createLinearGradient(titleTransition.revealFront - titleTransition.feather, 0,
+                                                                titleTransition.revealFront, 0);
+                            grad.addColorStop(0, "rgba(255,255,255,1)");
+                            grad.addColorStop(1, "rgba(255,255,255,0)");
+                            ctx.fillStyle = grad;
+                            ctx.fillRect(0, 0, width, height);
+                            ctx.restore();
+                        }
+                    }
+
+                    // Crisp plain title once the swipe finishes; draggable once the video is ready.
+                    Text {
+                        anchors.fill: parent
+                        verticalAlignment: Text.AlignVCenter
+                        text: root.downloadTitle
+                        textFormat: Text.PlainText
+                        renderType: Text.NativeRendering
+                        elide: Text.ElideRight
+                        font: input.font
+                        color: theme.base05
+                        visible: searchRow.titleSwipe >= 1
+                    }
+
+                    PointHandler {
+                        id: videoTitlePress
+                        enabled: videoTile.visible
+                        acceptedButtons: Qt.LeftButton
+                    }
+
+                    DragHandler {
+                        id: videoTitleDrag
+                        target: null
+                        enabled: videoTile.visible
+                    }
+
+                    HoverHandler {
+                        id: videoTitleHover
+                        enabled: videoTile.visible
+                        cursorShape: videoTitleDrag.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                    }
+                }
+
+                // Inline download progress on the right side of the bar while yt-dlp runs.
+                Row {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 20
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 10
+                    visible: root.downloadMode && (root.downloadState === "pending" || root.downloadState === "downloading")
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: Math.round(root.downloadProgress * 100) + "%"
+                        textFormat: Text.PlainText
+                        renderType: Text.NativeRendering
+                        font.family: root.fontFamily
+                        font.pixelSize: config.fontSize
+                        font.weight: Font.Medium
+                        color: Qt.alpha(theme.base05, 0.55)
+                        visible: root.downloadProgress >= 0
+                    }
+
+                    Item {
+                        width: 22
+                        height: 22
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: 11
+                            color: "transparent"
+                            border.width: 2
+                            border.color: Qt.alpha(theme.base05, 0.16)
+                        }
+
+                        Shape {
+                            id: progressRing
+                            anchors.fill: parent
+                            layer.enabled: true
+                            layer.samples: 4
+                            rotation: 0
+                            RotationAnimation on rotation {
+                                from: 0
+                                to: 360
+                                duration: 900
+                                loops: Animation.Infinite
+                                running: progressRing.visible && root.downloadProgress < 0
+                                onRunningChanged: if (!running) progressRing.rotation = 0
+                            }
+                            ShapePath {
+                                strokeColor: theme.base0D
+                                strokeWidth: 2
+                                fillColor: "transparent"
+                                capStyle: ShapePath.RoundCap
+                                PathAngleArc {
+                                    centerX: 11
+                                    centerY: 11
+                                    radiusX: 10
+                                    radiusY: 10
+                                    startAngle: -90
+                                    sweepAngle: root.downloadProgress >= 0 ? Math.max(12, root.downloadProgress * 360) : 100
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 20
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Failed"
+                    textFormat: Text.PlainText
+                    renderType: Text.NativeRendering
+                    font.family: root.fontFamily
+                    font.pixelSize: config.fontSize
+                    color: Qt.alpha(theme.base05, 0.5)
+                    visible: root.downloadMode && root.downloadState === "error"
+                }
+
+                // Finished video tile on the right side of the bar; dragging it exports the file via text/uri-list.
+                Item {
+                    id: videoTile
+                    anchors.right: parent.right
+                    anchors.rightMargin: 13
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 46
+                    height: 46
+                    property real entrance: 0
+                    NumberAnimation {
+                        id: videoTileEntrance
+                        target: videoTile
+                        property: "entrance"
+                        from: 0
+                        to: 1
+                        duration: 240
+                        easing.type: Easing.OutCubic
+                    }
+                    visible: root.downloadMode && root.downloadState === "ready" && root.downloadFile.length > 0
+                    opacity: entrance
+                    scale: (0.8 + 0.2 * entrance) * ((videoDragHandler.active || videoTitleDrag.active) ? 0.94 : videoHover.hovered ? 1.05 : 1.0)
+                    Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutQuad } }
+                    Accessible.name: root.downloadTitle || "Downloaded video"
+
+                    function refreshDragPreview() {
+                        if (!visible)
+                            return;
+                        Qt.callLater(() => {
+                            if (!videoTile.visible)
+                                return;
+                            videoTileVisual.grabToImage(result => {
+                                if (root.downloadState === "ready")
+                                    root.downloadDragGrab = result;
+                            }, Qt.size(46, 46));
+                        });
+                    }
+                    onVisibleChanged: {
+                        videoTileEntrance.stop();
+                        if (visible) {
+                            entrance = 0;
+                            videoTileEntrance.start();
+                            refreshDragPreview();
+                        } else {
+                            entrance = 0;
+                        }
+                    }
+
+                    Drag.dragType: Drag.Automatic
+                    Drag.supportedActions: Qt.CopyAction
+                    Drag.mimeData: root.downloadFile ? ({ "text/uri-list": root.fileUrl(root.downloadFile) + "\r\n" }) : ({})
+                    Drag.imageSource: root.downloadDragGrab ? root.downloadDragGrab.url : ""
+                    Drag.hotSpot.x: width / 2
+                    Drag.hotSpot.y: height / 2
+                    Drag.active: (videoDragHandler.active || videoTitleDrag.active) && visible
+                    Drag.onDragStarted: {
+                        grabResumeTimer.stop();
+                        root.grabSuspended = true;
+                        root.draggingVideo = true;
+                        grab.active = false;
+                    }
+                    Drag.onDragFinished: dropAction => {
+                        root.draggingVideo = false;
+                        if (dropAction !== Qt.IgnoreAction)
+                            root.hidePanel();
+                        else if (root.opened && root.isHyprland)
+                            grabResumeTimer.restart();
+                    }
+
+                    Item {
+                        id: videoTileVisual
+                        anchors.fill: parent
+
+                        ClippingRectangle {
+                            anchors.fill: parent
+                            radius: Math.max(0, card.radius - 13)
+                            color: Qt.alpha(theme.base05, 0.1)
+
+                            Image {
+                                id: videoThumb
+                                anchors.fill: parent
+                                source: videoTile.visible && root.downloadThumb ? root.fileUrl(root.downloadThumb) : ""
+                                sourceSize.width: 92
+                                sourceSize.height: 92
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                onStatusChanged: {
+                                    if (status === Image.Ready || status === Image.Error)
+                                        videoTile.refreshDragPreview();
+                                }
+                            }
+
+                            Rectangle {
+                                anchors.fill: parent
+                                color: Qt.rgba(0, 0, 0, 0.24)
+                                visible: videoThumb.status === Image.Ready
+                            }
+
+                            // Play triangle badge so the tile unmistakably reads as a video.
+                            Shape {
+                                anchors.centerIn: parent
+                                width: 16
+                                height: 16
+                                layer.enabled: true
+                                layer.samples: 4
+                                ShapePath {
+                                    strokeWidth: 0
+                                    fillColor: videoThumb.status === Image.Ready ? "#e6ffffff" : theme.base05
+                                    PathPolyline { path: [Qt.point(4.5, 2.5), Qt.point(13.5, 8), Qt.point(4.5, 13.5), Qt.point(4.5, 2.5)] }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: Math.max(0, card.radius - 13)
+                            color: "transparent"
+                            border.width: 1
+                            border.color: videoHover.hovered ? Qt.alpha(theme.base0D, 0.85) : Qt.alpha(theme.base05, 0.25)
+                        }
+                    }
+
+                    PointHandler {
+                        id: videoTilePress
+                        enabled: videoTile.visible
+                        acceptedButtons: Qt.LeftButton
+                    }
+
+                    DragHandler {
+                        id: videoDragHandler
+                        target: null
+                        enabled: videoTile.visible
+                    }
+
+                    HoverHandler {
+                        id: videoHover
+                        cursorShape: videoDragHandler.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     }
                 }
 
@@ -1055,6 +1734,7 @@ ShellRoot {
                             Text {
                                 anchors.centerIn: parent
                                 text: resultRow.modelData.kind === "app" ? "⌘" : "≡"
+                                renderType: Text.NativeRendering
                                 font.pixelSize: 15
                                 color: theme.base05
                             }
@@ -1121,6 +1801,7 @@ ShellRoot {
                             width: parent.width - x - 20
                             text: resultRow.modelData.title
                             textFormat: Text.PlainText
+                            renderType: Text.NativeRendering
                             elide: Text.ElideRight
                             font.family: root.fontFamily
                             font.pixelSize: config.fontSize

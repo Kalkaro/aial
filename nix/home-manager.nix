@@ -54,7 +54,10 @@ let
     // lib.optionalAttrs (cfg.font.family != null) { inherit (cfg.font) family; };
     inherit (cfg) search;
   }
-  // lib.optionalAttrs (cfg.palette != null) { palette = toString cfg.palette; };
+  // lib.optionalAttrs (cfg.palette != null) { palette = toString cfg.palette; }
+  // lib.optionalAttrs (cfg.download.directory != null) {
+    download.directory = toString cfg.download.directory;
+  };
 
   command = lib.escapeShellArgs (
     [ (lib.getExe cfg.package) ]
@@ -322,6 +325,16 @@ in
         "pkill"
       ];
       description = "Commands that turn the query into a shell command, as `!` does, when typed as its first word.";
+    };
+
+    download.directory = mkOption {
+      type = types.nullOr (types.either types.path types.str);
+      default = null;
+      example = "~/Videos";
+      description = ''
+        Directory where videos downloaded with `yt-dlp` are saved. Null uses
+        `$XDG_DOWNLOAD_DIR` or `~/Downloads`.
+      '';
     };
 
     service.enable = mkOption {

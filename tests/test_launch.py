@@ -268,5 +268,163 @@ class RunTests(unittest.TestCase):
         self.assertFalse((self.records / "systemd-run.json").exists())
 
 
+FAKE_YTDLP = '''
+import json, os, signal, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+mode = os.environ.get("FAKE_YTDLP_MODE", "ok")
+out_tmpl = args[args.index("-o") + 1]
+dl_dir = Path(out_tmpl).parent
+# --print-to-file appears twice: meta file and filepath file.
+ptf = [i for i, a in enumerate(args) if a == "--print-to-file"]
+meta_file = Path(args[ptf[0] + 2])
+path_file = Path(args[ptf[1] + 2])
+url = args[-1]
+
+if os.environ.get("FAKE_YTDLP_RECORD"):
+    Path(os.environ["FAKE_YTDLP_RECORD"]).write_text(json.dumps(args))
+
+if mode == "unsupported":
+    print(f"ERROR: Unsupported URL: {url}", file=sys.stderr)
+    sys.exit(1)
+if mode == "error":
+    print("ERROR: Private video", file=sys.stderr)
+    sys.exit(1)
+if mode == "hang":
+    Path(os.environ["FAKE_YTDLP_STARTED"]).write_text(str(os.getpid()))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    time.sleep(30)
+    sys.exit(0)
+
+if mode == "twitter":
+    extractor, uploader, title = "Twitter", "Poster Name", "Poster Name - Look at this clip"
+else:
+    extractor, uploader, title = "Youtube", "Channel", "Demo Video"
+
+print(f"AIAL_META {extractor}\\t{uploader}\\t{title}", flush=True)
+print("AIAL_PROGRESS  50.0%", flush=True)
+meta_file.write_text(f"{extractor}\\t{uploader}\\t{title}\\n")
+video = dl_dir / f"{title}.mp4"
+video.write_bytes(b"fake-video")
+if mode != "no-thumb":
+    (dl_dir / f"{title}.jpg").write_bytes(b"fake-jpg")
+path_file.write_text(str(video) + "\\n")
+'''
+
+
+class DownloadTests(unittest.TestCase):
+    """--download, which the panel runs against the user's yt-dlp."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name).resolve()
+        self.bin = self.base / "bin"
+        self.runtime = self.base / "run"
+        self.bin.mkdir()
+        self.runtime.mkdir(mode=0o700)
+        for tool in ("dirname", "mkdir", "mktemp", "ls", "tail", "rm", "mv", "head", "grep", "cat"):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.env = dict(PATH=str(self.bin), HOME=str(self.base), XDG_RUNTIME_DIR=str(self.runtime))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def install_ytdlp(self, marker=""):
+        path = self.bin / "yt-dlp"
+        path.write_text(f"#!{sys.executable}\n{marker}" + FAKE_YTDLP)
+        path.chmod(0o755)
+        return path
+
+    def run_download(self, *args, **env):
+        return subprocess.run([shutil.which("bash"), str(ROOT / "launch.sh"), "--download", *args],
+                              env=dict(self.env, **env), text=True, capture_output=True, timeout=10)
+
+    def test_missing_ytdlp_exits_127(self):
+        result = self.run_download("--", "https://example.com/watch?v=1")
+        self.assertEqual(result.returncode, 127)
+        self.assertIn("yt-dlp is not installed", result.stderr)
+
+    def test_successful_download_saves_to_downloads_and_keeps_thumb_in_runtime(self):
+        self.install_ytdlp()
+        record = self.base / "args.json"
+        result = self.run_download("--", "https://youtu.be/abc", FAKE_YTDLP_RECORD=str(record))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("AIAL_META Youtube\tChannel\tDemo Video", lines)
+        self.assertIn("AIAL_PROGRESS  50.0%", lines)
+        thumb = Path(next(line.removeprefix("AIAL_THUMB ") for line in lines if line.startswith("AIAL_THUMB ")))
+        video = Path(next(line.removeprefix("AIAL_FILE ") for line in lines if line.startswith("AIAL_FILE ")))
+        self.assertEqual(video, self.base / "Downloads/Demo Video.mp4")
+        self.assertTrue(video.is_file())
+        self.assertTrue(thumb.is_file())
+        self.assertEqual(thumb.parent, self.runtime / "applesearch")
+        self.assertEqual([p.name for p in (self.base / "Downloads").iterdir()], ["Demo Video.mp4"])
+        args = json.loads(record.read_text())
+        self.assertIn("--no-playlist", args)
+        self.assertIn("--playlist-items", args)
+        self.assertNotIn("--convert-thumbnails", args, "skipped without ffmpeg")
+
+    def test_custom_directory_and_collision_avoidance(self):
+        self.install_ytdlp()
+        first = self.run_download("--directory", "~/Videos", "--", "https://youtu.be/abc")
+        second = self.run_download("--directory", "~/Videos", "--", "https://youtu.be/abc")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        file1 = Path(next(l.removeprefix("AIAL_FILE ") for l in first.stdout.splitlines() if l.startswith("AIAL_FILE ")))
+        file2 = Path(next(l.removeprefix("AIAL_FILE ") for l in second.stdout.splitlines() if l.startswith("AIAL_FILE ")))
+        self.assertEqual(file1, self.base / "Videos/Demo Video.mp4")
+        self.assertEqual(file2, self.base / "Videos/Demo Video (2).mp4")
+
+    def test_twitter_poster_name_is_stripped_from_filename(self):
+        self.install_ytdlp()
+        result = self.run_download("--", "https://x.com/poster/status/123", FAKE_YTDLP_MODE="twitter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        video = Path(next(l.removeprefix("AIAL_FILE ") for l in result.stdout.splitlines() if l.startswith("AIAL_FILE ")))
+        self.assertEqual(video, self.base / "Downloads/Look at this clip.mp4")
+        self.assertTrue(video.is_file())
+
+    def test_convert_thumbnails_enabled_when_ffmpeg_is_present(self):
+        self.install_ytdlp()
+        ffmpeg = self.bin / "ffmpeg"
+        ffmpeg.write_text("#!/bin/sh\nexit 0\n")
+        ffmpeg.chmod(0o755)
+        record = self.base / "args.json"
+        result = self.run_download("--", "https://youtu.be/abc", FAKE_YTDLP_RECORD=str(record))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads(record.read_text())
+        self.assertIn("--convert-thumbnails", args)
+
+    def test_unsupported_url_exits_3_and_cleans_up(self):
+        self.install_ytdlp()
+        result = self.run_download("--", "https://github.com/Kalkaro/aial", FAKE_YTDLP_MODE="unsupported")
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(list((self.runtime / "applesearch").glob("dl-*")), [])
+
+    def test_failed_download_exits_nonzero_and_cleans_up(self):
+        self.install_ytdlp()
+        result = self.run_download("--", "https://x.com/user/status/1", FAKE_YTDLP_MODE="error")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(list((self.runtime / "applesearch").glob("dl-*")), [])
+
+    def test_sigterm_cancels_ytdlp_and_removes_partial_directory(self):
+        self.install_ytdlp()
+        started = self.base / "started"
+        proc = subprocess.Popen(
+            [shutil.which("bash"), str(ROOT / "launch.sh"), "--download", "--", "https://youtu.be/slow"],
+            env=dict(self.env, FAKE_YTDLP_MODE="hang", FAKE_YTDLP_STARTED=str(started)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 5
+        while not started.exists():
+            self.assertLess(time.monotonic(), deadline, "yt-dlp did not start")
+            time.sleep(0.02)
+        proc.terminate()
+        proc.wait(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+        self.assertEqual(list((self.runtime / "applesearch").glob("dl-*")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

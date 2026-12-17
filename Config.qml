@@ -76,6 +76,9 @@ QtObject {
                "nmcli", "xdg-open", "wl-copy"];
     }
 
+    // Where yt-dlp saves downloaded videos; empty uses $XDG_DOWNLOAD_DIR or ~/Downloads.
+    readonly property string downloadDirectory: str(section("download").directory, "")
+
     // The text last parsed, so reading an unchanged file again leaves the settings alone.
     property string loaded: ""
 
