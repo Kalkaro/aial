@@ -383,9 +383,12 @@ print(f"AIAL_META {extractor}\\t{uploader}\\t{title}", flush=True)
 print("AIAL_PROGRESS  50.0%", flush=True)
 meta_file.write_text(f"{extractor}\\t{uploader}\\t{title}\\n")
 video = dl_dir / f"{title}.mp4"
-video.write_bytes(b"fake-video")
+video.write_bytes(os.environ.get("FAKE_YTDLP_CONTENT", "fake-video").encode())
 if mode != "no-thumb":
     (dl_dir / f"{title}.jpg").write_bytes(b"fake-jpg")
+if os.environ.get("FAKE_YTDLP_CALLS"):
+    with open(os.environ["FAKE_YTDLP_CALLS"], "a") as fh:
+        fh.write(url + "\\n")
 path_file.write_text(str(video) + "\\n")
 '''
 
@@ -400,7 +403,7 @@ class DownloadTests(unittest.TestCase):
         self.runtime = self.base / "run"
         self.bin.mkdir()
         self.runtime.mkdir(mode=0o700)
-        for tool in ("dirname", "mkdir", "mktemp", "ls", "tail", "rm", "mv", "head", "grep", "cat"):
+        for tool in ("dirname", "mkdir", "mktemp", "ls", "tail", "rm", "mv", "head", "grep", "cat", "sha256sum"):
             (self.bin / tool).symlink_to(shutil.which(tool))
         self.env = dict(PATH=str(self.bin), HOME=str(self.base), XDG_RUNTIME_DIR=str(self.runtime))
 
@@ -444,14 +447,52 @@ class DownloadTests(unittest.TestCase):
 
     def test_custom_directory_and_collision_avoidance(self):
         self.install_ytdlp()
-        first = self.run_download("--directory", "~/Videos", "--", "https://youtu.be/abc")
-        second = self.run_download("--directory", "~/Videos", "--", "https://youtu.be/abc")
+        first = self.run_download("--directory", "~/Videos", "--", "https://youtu.be/abc",
+                                  FAKE_YTDLP_CONTENT="video-one")
+        second = self.run_download("--directory", "~/Videos", "--", "https://youtu.be/def",
+                                   FAKE_YTDLP_CONTENT="video-two")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(second.returncode, 0, second.stderr)
         file1 = Path(next(l.removeprefix("AIAL_FILE ") for l in first.stdout.splitlines() if l.startswith("AIAL_FILE ")))
         file2 = Path(next(l.removeprefix("AIAL_FILE ") for l in second.stdout.splitlines() if l.startswith("AIAL_FILE ")))
         self.assertEqual(file1, self.base / "Videos/Demo Video.mp4")
         self.assertEqual(file2, self.base / "Videos/Demo Video (2).mp4")
+
+    def test_duplicate_url_reuses_existing_file_without_redownloading(self):
+        self.install_ytdlp()
+        calls = self.base / "ytdlp.calls"
+        first = self.run_download("--directory", "~/Videos", "--", "https://x.com/poster/status/123?s=20&t=abc",
+                                  FAKE_YTDLP_MODE="twitter", FAKE_YTDLP_CALLS=str(calls))
+        second = self.run_download("--directory", "~/Videos", "--", "https://twitter.com/poster/status/123",
+                                   FAKE_YTDLP_MODE="twitter", FAKE_YTDLP_CALLS=str(calls))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        file1 = Path(next(l.removeprefix("AIAL_FILE ") for l in first.stdout.splitlines() if l.startswith("AIAL_FILE ")))
+        file2 = Path(next(l.removeprefix("AIAL_FILE ") for l in second.stdout.splitlines() if l.startswith("AIAL_FILE ")))
+        self.assertEqual(file1, self.base / "Videos/Look at this clip.mp4")
+        self.assertEqual(file2, file1)
+        self.assertIn("AIAL_META Twitter\tPoster Name\tPoster Name - Look at this clip", second.stdout.splitlines())
+        self.assertEqual(calls.read_text().splitlines(), ["https://x.com/poster/status/123?s=20&t=abc"])
+        self.assertEqual([p.name for p in (self.base / "Videos").iterdir()], ["Look at this clip.mp4"])
+        # Deleting the file triggers a fresh download again.
+        file1.unlink()
+        third = self.run_download("--directory", "~/Videos", "--", "https://twitter.com/poster/status/123",
+                                  FAKE_YTDLP_MODE="twitter", FAKE_YTDLP_CALLS=str(calls))
+        self.assertEqual(third.returncode, 0, third.stderr)
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertTrue(file1.is_file())
+
+    def test_identical_content_from_different_url_reuses_existing_file(self):
+        self.install_ytdlp()
+        first = self.run_download("--directory", "~/Videos", "--", "https://youtu.be/abc")
+        second = self.run_download("--directory", "~/Videos", "--", "https://www.youtube.com/watch?v=abc")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        file1 = Path(next(l.removeprefix("AIAL_FILE ") for l in first.stdout.splitlines() if l.startswith("AIAL_FILE ")))
+        file2 = Path(next(l.removeprefix("AIAL_FILE ") for l in second.stdout.splitlines() if l.startswith("AIAL_FILE ")))
+        self.assertEqual(file1, self.base / "Videos/Demo Video.mp4")
+        self.assertEqual(file2, file1)
+        self.assertEqual([p.name for p in (self.base / "Videos").iterdir()], ["Demo Video.mp4"])
 
     def test_twitter_poster_name_is_stripped_from_filename(self):
         self.install_ytdlp()

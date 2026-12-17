@@ -111,6 +111,40 @@ download_media() {
     fi
     mkdir -p "$target_dir"
 
+    # Persistent URL-to-file cache so re-pasting the same URL reuses the existing download immediately.
+    local dl_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/applesearch/downloads"
+    local canonical_url="${url%%#*}"
+    local lower_canon="${canonical_url,,}"
+    if [[ "$lower_canon" =~ ^https?://([^/]*\.)?(x|twitter|vxtwitter|fxtwitter|fixupx)\.com(/.*)$ ]]; then
+        local tw_path="${canonical_url#*://}"
+        tw_path="/${tw_path#*/}"
+        tw_path="${tw_path%%\?*}"
+        tw_path="${tw_path%/}"
+        if [[ "$tw_path" == *"/status/"* ]]; then
+            canonical_url="https://x.com$tw_path"
+        fi
+    fi
+    local cache_file=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        local cache_hash
+        cache_hash="$(printf '%s\n%s' "$target_dir" "$canonical_url" | sha256sum)"
+        cache_file="$dl_cache_dir/${cache_hash%% *}"
+        if [[ -f "$cache_file" ]]; then
+            local cached_file="" cached_thumb="" cached_meta=""
+            {
+                IFS= read -r cached_file || true
+                IFS= read -r cached_thumb || true
+                IFS= read -r cached_meta || true
+            } < "$cache_file"
+            if [[ -n "$cached_file" && -s "$cached_file" ]]; then
+                [[ -z "$cached_meta" ]] || printf 'AIAL_META %s\n' "$cached_meta"
+                [[ -z "$cached_thumb" || ! -f "$cached_thumb" ]] || printf 'AIAL_THUMB %s\n' "$cached_thumb"
+                printf 'AIAL_FILE %s\n' "$cached_file"
+                exit 0
+            fi
+        fi
+    fi
+
     local stage_root="${XDG_RUNTIME_DIR:-/tmp}/applesearch"
     mkdir -p -m 700 "$stage_root"
     # Keep at most 20 recent preview thumbnails in tmpfs.
@@ -182,9 +216,10 @@ download_media() {
         exit 1
     fi
 
-    local extractor="" uploader="" raw_title=""
+    local extractor="" uploader="" raw_title="" meta_line=""
     if [[ -f "$meta_file" ]]; then
-        IFS=$'\t' read -r extractor uploader raw_title < "$meta_file" || true
+        IFS= read -r meta_line < "$meta_file" || true
+        IFS=$'\t' read -r extractor uploader raw_title <<< "$meta_line" || true
     fi
 
     local base_name="${video_file##*/}"
@@ -208,13 +243,35 @@ download_media() {
         fi
     fi
 
+    # Reuse an existing identical video instead of creating duplicate "(2)", "(3)", ... copies.
+    files_identical() {
+        local a="$1" b="$2"
+        if command -v cmp >/dev/null 2>&1; then
+            cmp -s -- "$a" "$b"
+            return $?
+        elif command -v sha256sum >/dev/null 2>&1; then
+            local ha hb
+            ha="$(sha256sum -- "$a" 2>/dev/null)" || return 1
+            hb="$(sha256sum -- "$b" 2>/dev/null)" || return 1
+            [[ "${ha%% *}" == "${hb%% *}" ]]
+            return $?
+        fi
+        return 1
+    }
+
     local dest="$target_dir/$stem$ext"
-    local n=2
+    local reused=0 n=2
     while [[ -e "$dest" ]]; do
+        if [[ -f "$dest" ]] && files_identical "$video_file" "$dest"; then
+            reused=1
+            break
+        fi
         dest="$target_dir/$stem ($n)$ext"
         (( n++ ))
     done
-    mv -- "$video_file" "$dest"
+    if (( ! reused )); then
+        mv -- "$video_file" "$dest"
+    fi
 
     # Keep a Qt-readable thumbnail in tmpfs so the user's download folder stays clean.
     local candidate thumb="" lower=""
@@ -231,6 +288,12 @@ download_media() {
         esac
     done
     rm -rf -- "$dl_dir"
+
+    if [[ -n "$cache_file" ]]; then
+        mkdir -p -m 700 "$dl_cache_dir"
+        printf '%s\n%s\n%s\n' "$dest" "$thumb" "$meta_line" > "$cache_file.tmp.$$" &&
+            mv -f -- "$cache_file.tmp.$$" "$cache_file" || rm -f -- "$cache_file.tmp.$$"
+    fi
 
     [[ -z "$thumb" ]] || printf 'AIAL_THUMB %s\n' "$thumb"
     printf 'AIAL_FILE %s\n' "$dest"

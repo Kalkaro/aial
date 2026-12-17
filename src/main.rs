@@ -434,6 +434,50 @@ fn is_twitter_url(url: &str) -> bool {
     false
 }
 
+fn canonicalize_download_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    if is_twitter_url(no_frag) {
+        let after_scheme = no_frag
+            .find("://")
+            .map(|p| &no_frag[p + 3..])
+            .unwrap_or(no_frag);
+        if let Some(slash) = after_scheme.find('/') {
+            let path = after_scheme[slash..].split('?').next().unwrap_or("");
+            if path.contains("/status/") {
+                return format!("https://x.com{}", path.trim_end_matches('/'));
+            }
+        }
+    }
+    no_frag.to_string()
+}
+
+fn files_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 65536];
+    let mut bb = [0u8; 65536];
+    let mut remaining = ma.len();
+    while remaining > 0 {
+        let chunk = (remaining as usize).min(ba.len());
+        if fa.read_exact(&mut ba[..chunk]).is_err() || fb.read_exact(&mut bb[..chunk]).is_err() {
+            return false;
+        }
+        if ba[..chunk] != bb[..chunk] {
+            return false;
+        }
+        remaining -= chunk as u64;
+    }
+    true
+}
+
 fn download_media(args: &[OsString]) -> i32 {
     let mut target_dir = String::new();
     let mut url = String::new();
@@ -484,6 +528,36 @@ fn download_media(args: &[OsString]) -> i32 {
     };
     if fs::create_dir_all(&target_path).is_err() {
         return 1;
+    }
+
+    // Persistent URL-to-file cache so re-pasting the same URL reuses the existing download immediately.
+    let cache_home = env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{home}/.cache"));
+    let dl_cache_dir = Path::new(&cache_home).join("applesearch/downloads");
+    let canonical_url = canonicalize_download_url(&url);
+    let cache_key = sha256_hex(format!("{}\n{}", target_path.to_string_lossy(), canonical_url).as_bytes());
+    let cache_file = dl_cache_dir.join(&cache_key);
+    if let Ok(cached) = fs::read_to_string(&cache_file) {
+        let mut lines = cached.lines();
+        let cached_file = lines.next().unwrap_or("");
+        let cached_thumb = lines.next().unwrap_or("");
+        let cached_meta = lines.next().unwrap_or("");
+        if !cached_file.is_empty()
+            && fs::metadata(cached_file)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+        {
+            if !cached_meta.is_empty() {
+                println!("AIAL_META {cached_meta}");
+            }
+            if !cached_thumb.is_empty() && Path::new(cached_thumb).is_file() {
+                println!("AIAL_THUMB {cached_thumb}");
+            }
+            println!("AIAL_FILE {cached_file}");
+            return 0;
+        }
     }
 
     let stage_root = PathBuf::from(env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
@@ -610,17 +684,17 @@ fn download_media(args: &[OsString]) -> i32 {
         return 1;
     }
 
-    let (extractor, uploader) = fs::read_to_string(&meta_file)
+    let meta_line = fs::read_to_string(&meta_file)
         .ok()
         .and_then(|s| s.lines().next().map(|l| l.to_string()))
-        .map(|l| {
-            let mut parts = l.split('\t');
-            (
-                parts.next().unwrap_or("").to_string(),
-                parts.next().unwrap_or("").to_string(),
-            )
-        })
         .unwrap_or_default();
+    let (extractor, uploader) = {
+        let mut parts = meta_line.split('\t');
+        (
+            parts.next().unwrap_or("").to_string(),
+            parts.next().unwrap_or("").to_string(),
+        )
+    };
 
     let base_name = video_path
         .file_name()
@@ -647,13 +721,19 @@ fn download_media(args: &[OsString]) -> i32 {
         }
     }
 
+    // Reuse an existing identical video instead of creating duplicate "(2)", "(3)", ... copies.
     let mut dest = target_path.join(format!("{stem}{ext}"));
+    let mut reused = false;
     let mut n = 2u32;
     while dest.exists() {
+        if dest.is_file() && files_identical(&video_path, &dest) {
+            reused = true;
+            break;
+        }
         dest = target_path.join(format!("{stem} ({n}){ext}"));
         n += 1;
     }
-    if move_file_cross_fs(&video_path, &dest).is_err() {
+    if !reused && move_file_cross_fs(&video_path, &dest).is_err() {
         return 1;
     }
 
@@ -683,6 +763,18 @@ fn download_media(args: &[OsString]) -> i32 {
                 }
                 _ => {}
             }
+        }
+    }
+
+    if ensure_dir_700(&dl_cache_dir).is_ok() {
+        let thumb_str = thumb_out
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cache_content = format!("{}\n{}\n{}\n", dest.to_string_lossy(), thumb_str, meta_line);
+        let tmp_cache = dl_cache_dir.join(format!("{cache_key}.tmp.{}", unsafe { getpid() }));
+        if fs::write(&tmp_cache, cache_content).is_ok() {
+            let _ = fs::rename(&tmp_cache, &cache_file);
         }
     }
 
