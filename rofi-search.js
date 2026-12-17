@@ -39,10 +39,106 @@ var ALL_MATCH_FIELDS = {
     comment: true
 };
 
-// Reusable scratch buffers to avoid allocations in hot scoring loops.
+// Reusable scratch buffers to avoid allocations in hot scoring/sorting loops.
 var _levColumn = new Int32Array(256);
 var _fzfScore = new Int32Array(FUZZY_SCORER_MAX_LENGTH);
 var _fzfDp = new Int32Array(FUZZY_SCORER_MAX_LENGTH);
+var _sortKeys = new Float64Array(256);
+var _hasTypedSort = typeof _sortKeys.sort === "function";
+var _qsortStack = new Int32Array(64);
+var _uniStamp = new Int32Array(64);
+var _biStamp = new Int32Array(4096);
+var _stampEpoch = 0;
+var EMPTY_LIST = [];
+
+function zeroInt32(arr) {
+    for (var i = 0; i < arr.length; i++)
+        arr[i] = 0;
+}
+
+// Sort arr[0..count-1] ascending in-place; uses native TypedArray.sort in V8 and fast
+// zero-allocation iterative quicksort + insertion sort in runtimes without it (e.g. Qt 6 QV4).
+function sortFloat64Prefix(arr, count) {
+    if (count <= 1)
+        return;
+    if (_hasTypedSort) {
+        arr.subarray(0, count).sort();
+        return;
+    }
+    var stack = _qsortStack;
+    var sp = 0;
+    stack[sp++] = 0;
+    stack[sp++] = count - 1;
+    while (sp > 0) {
+        var hi = stack[--sp];
+        var lo = stack[--sp];
+        while (hi - lo > 16) {
+            var mid = (lo + hi) >>> 1;
+            var a = arr[lo];
+            var b = arr[mid];
+            var c = arr[hi];
+            // Median-of-3 pivot.
+            var pivot;
+            if (a < b) {
+                pivot = b < c ? b : (a < c ? c : a);
+            } else {
+                pivot = a < c ? a : (b < c ? c : b);
+            }
+            var i = lo;
+            var j = hi;
+            while (i <= j) {
+                while (arr[i] < pivot) i++;
+                while (arr[j] > pivot) j--;
+                if (i <= j) {
+                    var t = arr[i];
+                    arr[i] = arr[j];
+                    arr[j] = t;
+                    i++;
+                    j--;
+                }
+            }
+            // Push larger partition, loop on smaller to bound stack depth to O(log N).
+            if (j - lo < hi - i) {
+                if (i < hi) {
+                    stack[sp++] = i;
+                    stack[sp++] = hi;
+                }
+                hi = j;
+            } else {
+                if (lo < j) {
+                    stack[sp++] = lo;
+                    stack[sp++] = j;
+                }
+                lo = i;
+            }
+        }
+        // Insertion sort for small partitions.
+        for (var k = lo + 1; k <= hi; k++) {
+            var v = arr[k];
+            var m = k - 1;
+            while (m >= lo && arr[m] > v) {
+                arr[m + 1] = arr[m];
+                m--;
+            }
+            arr[m + 1] = v;
+        }
+    }
+}
+
+// Compact 6-bit slot table for ASCII characters (0 = separator/unindexed, 1..63 = indexed).
+// Because '\x00' maps to 0, bigrams never cross field boundaries inside allLower.
+var _charSlot = (function() {
+    var t = new Uint8Array(128);
+    var i;
+    for (i = 0; i < 26; i++)
+        t[97 + i] = 1 + i; // a-z -> 1..26
+    for (i = 0; i < 10; i++)
+        t[48 + i] = 27 + i; // 0-9 -> 27..36
+    var punct = " -_./+:'()@&,#[]~!?*=$%;\"<>";
+    for (i = 0; i < punct.length; i++)
+        t[punct.charCodeAt(i)] = 37 + i; // 37..63
+    return t;
+})();
 
 // Cached collator when Intl is available (much faster than repeated localeCompare).
 var _collator = (typeof Intl !== "undefined" && Intl.Collator) ? new Intl.Collator() : null;
@@ -54,7 +150,8 @@ function compareNames(a, b) {
     return _collator ? _collator.compare(a, b) : a.localeCompare(b);
 }
 
-// 32-bit bitmask of lowercase ASCII letters (a-z -> bits 0..25) and digits (0-9 -> bits 26..31 folded).
+// 32-bit bitmask of lowercase ASCII letters (a-z -> bits 0..25, exact 1-to-1)
+// and digits (0-9 -> bits 26..31 folded).
 function asciiBitmask(lowerStr) {
     var mask = 0;
     var len = lowerStr.length;
@@ -140,8 +237,9 @@ function simplifyString(text) {
 
     var str = String(text);
     // Fast path for pure ASCII: NFD decomposition is identity.
+    var len = str.length;
     var ascii = true;
-    for (var k = 0; k < str.length; k++) {
+    for (var k = 0; k < len; k++) {
         if (str.charCodeAt(k) > 127) {
             ascii = false;
             break;
@@ -271,6 +369,28 @@ function isSubsequenceStr(needle, haystack) {
     return true;
 }
 
+function isSubsequenceChars(chars, haystack) {
+    var pos = 0;
+    var len = chars.length;
+    for (var i = 0; i < len; i++) {
+        pos = haystack.indexOf(chars[i], pos);
+        if (pos === -1)
+            return false;
+        pos++;
+    }
+    return true;
+}
+
+function anySubsequenceChars(chars, values) {
+    var vLen = values.length;
+    for (var i = 0; i < vLen; i++) {
+        var v = values[i];
+        if (v && isSubsequenceChars(chars, v))
+            return true;
+    }
+    return false;
+}
+
 function isSubsequencePts(needlePts, haystack) {
     var pos = 0;
     var len = needlePts.length;
@@ -292,29 +412,51 @@ function createTokenMatcher(raw, options) {
     var needle = caseSensitive ? source : source.toLowerCase();
     var lowerNeedle = caseSensitive ? source.toLowerCase() : needle;
     var mask = asciiBitmask(lowerNeedle);
+    var singleLetterBit = 0;
+    if (!caseSensitive && needle.length === 1) {
+        var c0 = needle.charCodeAt(0);
+        if (c0 >= 97 && c0 <= 122)
+            singleLetterBit = 1 << (c0 - 97);
+    }
 
     if (method === "normal") {
+        var noNul = lowerNeedle.indexOf("\x00") === -1;
         return {
             kind: "normal",
             raw: raw,
             options: options,
             needle: needle,
+            lowerNeedle: lowerNeedle,
             mask: mask,
-            canBlobReject: needle.indexOf("\x00") === -1,
+            singleLetterBit: singleLetterBit,
+            canBlobReject: noNul,
+            canListBlob: !caseSensitive && noNul,
             canMaskReject: mask !== 0,
             regex: null
         };
     }
     if (method === "fuzzy") {
         var pts = hasSurrogate(needle) ? toCodePoints(needle) : null;
+        var lowerPts = caseSensitive ? (hasSurrogate(lowerNeedle) ? toCodePoints(lowerNeedle) : null) : pts;
+        var needleChars = null;
+        if (!pts && needle.length > 0) {
+            needleChars = new Array(needle.length);
+            for (var nc = 0; nc < needle.length; nc++)
+                needleChars[nc] = needle.charAt(nc);
+        }
         return {
             kind: "fuzzy",
             raw: raw,
             options: options,
             needle: needle,
+            needleChars: needleChars,
+            lowerNeedle: lowerNeedle,
             pts: pts,
+            lowerPts: lowerPts,
             mask: mask,
-            canBlobReject: needle.indexOf("\x00") === -1 && needle.indexOf("\n") === -1 && needle.indexOf("\r") === -1,
+            singleLetterBit: singleLetterBit,
+            canBlobReject: lowerNeedle.indexOf("\x00") === -1 && lowerNeedle.indexOf("\n") === -1 && lowerNeedle.indexOf("\r") === -1,
+            canListBlob: false,
             canMaskReject: mask !== 0,
             regex: null
         };
@@ -325,8 +467,11 @@ function createTokenMatcher(raw, options) {
             raw: raw,
             options: options,
             needle: needle,
+            lowerNeedle: lowerNeedle,
             mask: mask,
-            canBlobReject: needle.indexOf("\x00") === -1,
+            singleLetterBit: 0,
+            canBlobReject: lowerNeedle.indexOf("\x00") === -1,
+            canListBlob: false,
             canMaskReject: mask !== 0,
             regex: createMatchRegex(raw, options)
         };
@@ -336,8 +481,11 @@ function createTokenMatcher(raw, options) {
         raw: raw,
         options: options,
         needle: needle,
+        lowerNeedle: lowerNeedle,
         mask: 0,
+        singleLetterBit: 0,
         canBlobReject: false,
+        canListBlob: false,
         canMaskReject: false,
         regex: createMatchRegex(raw, options)
     };
@@ -385,16 +533,18 @@ function createTokens(pattern, options) {
     return tokens;
 }
 
-function testMatcher(matcher, haystack, origHaystack) {
+function testMatcher(matcher, haystack, origHaystack, noNewline) {
     var kind = matcher.kind;
     if (kind === "normal")
         return haystack.indexOf(matcher.needle) !== -1;
     if (kind === "fuzzy") {
         if (matcher.needle.length === 0)
             return true;
-        if (haystack.indexOf("\n") === -1 && haystack.indexOf("\r") === -1) {
-            return matcher.pts
-                ? isSubsequencePts(matcher.pts, haystack)
+        if (noNewline || (haystack.indexOf("\n") === -1 && haystack.indexOf("\r") === -1)) {
+            if (matcher.pts)
+                return isSubsequencePts(matcher.pts, haystack);
+            return matcher.needleChars
+                ? isSubsequenceChars(matcher.needleChars, haystack)
                 : isSubsequenceStr(matcher.needle, haystack);
         }
         if (!matcher.regex)
@@ -417,14 +567,15 @@ function blobMightMatch(matcher, blob, blobMask) {
         return false;
     if (!matcher.canBlobReject)
         return true;
+    var ln = matcher.lowerNeedle;
     if (matcher.kind === "fuzzy") {
-        if (matcher.needle.length === 0)
+        if (ln.length === 0)
             return true;
-        return matcher.pts
-            ? isSubsequencePts(matcher.pts, blob)
-            : isSubsequenceStr(matcher.needle, blob);
+        return matcher.lowerPts
+            ? isSubsequencePts(matcher.lowerPts, blob)
+            : isSubsequenceStr(ln, blob);
     }
-    return blob.indexOf(matcher.needle) !== -1;
+    return blob.indexOf(ln) !== -1;
 }
 
 function matchSingleValue(token, haystack, origHaystack) {
@@ -436,12 +587,107 @@ function matchSingleValue(token, haystack, origHaystack) {
     return token.invert ? !match : match;
 }
 
+function matchSingleValueMasked(token, haystack, origHaystack, fieldMask, noNewline) {
+    if (!haystack)
+        return false;
+    var p = token.primary;
+    var match = false;
+    if (!p.canMaskReject || (fieldMask & p.mask) === p.mask) {
+        if (p.singleLetterBit !== 0)
+            match = true;
+        else
+            match = testMatcher(p, haystack, origHaystack, noNewline);
+    }
+    if (!match && token.layout) {
+        var l = token.layout;
+        if (!l.canMaskReject || (fieldMask & l.mask) === l.mask) {
+            if (l.singleLetterBit !== 0)
+                match = true;
+            else
+                match = testMatcher(l, haystack, origHaystack, noNewline);
+        }
+    }
+    return match;
+}
+
 function matchValueList(token, values, origValues) {
     for (var i = 0; i < values.length; i++) {
         if (values[i] && matchSingleValue(token, values[i], origValues[i]))
             return true;
     }
     return false;
+}
+
+function matchValueListMasked(token, values, origValues, listBlob, listMask, noNewline) {
+    var p = token.primary;
+    var l = token.layout;
+    var pCan = !p.canMaskReject || (listMask & p.mask) === p.mask;
+    var lCan = l !== null && (!l.canMaskReject || (listMask & l.mask) === l.mask);
+    if (!pCan && !lCan)
+        return false;
+
+    if (pCan) {
+        if (p.singleLetterBit !== 0)
+            return true;
+        if (p.canListBlob) {
+            if (listBlob.indexOf(p.needle) !== -1)
+                return true;
+            pCan = false;
+        } else if (p.kind === "fuzzy" && noNewline && p.needleChars && p.needle === p.lowerNeedle) {
+            if (!isSubsequenceChars(p.needleChars, listBlob))
+                pCan = false;
+        }
+    }
+    if (lCan) {
+        if (l.singleLetterBit !== 0)
+            return true;
+        if (l.canListBlob) {
+            if (listBlob.indexOf(l.needle) !== -1)
+                return true;
+            lCan = false;
+        } else if (l.kind === "fuzzy" && noNewline && l.needleChars && l.needle === l.lowerNeedle) {
+            if (!isSubsequenceChars(l.needleChars, listBlob))
+                lCan = false;
+        }
+    }
+    if (!pCan && !lCan)
+        return false;
+
+    for (var i = 0; i < values.length; i++) {
+        var v = values[i];
+        if (!v)
+            continue;
+        if (pCan && testMatcher(p, v, origValues[i], noNewline))
+            return true;
+        if (lCan && testMatcher(l, v, origValues[i], noNewline))
+            return true;
+    }
+    return false;
+}
+
+function joinLowerList(arr) {
+    var len = arr.length;
+    if (len === 0)
+        return "";
+    if (len === 1)
+        return arr[0];
+    var out = arr[0];
+    for (var i = 1; i < len; i++) {
+        var s = arr[i];
+        if (s)
+            out = out ? (out + "\x00" + s) : s;
+    }
+    return out;
+}
+
+function buildAllLower(nameLower, genericLower, execLower, catBlob, kwBlob, commentLower) {
+    var out = nameLower;
+    if (genericLower) out = out ? (out + "\x00" + genericLower) : genericLower;
+    if (execLower) out = out ? (out + "\x00" + execLower) : execLower;
+    if (catBlob) out = out ? (out + "\x00" + catBlob) : catBlob;
+    if (kwBlob) out = out ? (out + "\x00" + kwBlob) : kwBlob;
+    if (commentLower) out = out ? (out + "\x00" + commentLower) : commentLower;
+    return out;
 }
 
 // Lazily build and cache normalized fields when normalizeMatch is enabled.
@@ -453,15 +699,17 @@ function getNormalizedFields(app) {
     var genericName = simplifyString(app.genericName);
     var exec = simplifyString(app.exec);
     var comment = simplifyString(app.comment);
-    var categories = new Array(app.categories.length);
-    var categoriesLower = new Array(app.categories.length);
-    for (var i = 0; i < app.categories.length; i++) {
+    var catLen = app.categories.length;
+    var categories = new Array(catLen);
+    var categoriesLower = new Array(catLen);
+    for (var i = 0; i < catLen; i++) {
         categories[i] = simplifyString(app.categories[i]);
         categoriesLower[i] = categories[i].toLowerCase();
     }
-    var keywords = new Array(app.keywords.length);
-    var keywordsLower = new Array(app.keywords.length);
-    for (var j = 0; j < app.keywords.length; j++) {
+    var kwLen = app.keywords.length;
+    var keywords = new Array(kwLen);
+    var keywordsLower = new Array(kwLen);
+    for (var j = 0; j < kwLen; j++) {
         keywords[j] = simplifyString(app.keywords[j]);
         keywordsLower[j] = keywords[j].toLowerCase();
     }
@@ -470,18 +718,17 @@ function getNormalizedFields(app) {
     var genericLower = genericName.toLowerCase();
     var execLower = exec.toLowerCase();
     var commentLower = comment.toLowerCase();
+    var catBlob = joinLowerList(categoriesLower);
+    var kwBlob = joinLowerList(keywordsLower);
+    var allLower = buildAllLower(nameLower, genericLower, execLower, catBlob, kwBlob, commentLower);
 
-    var blobParts = [];
-    if (nameLower) blobParts.push(nameLower);
-    if (genericLower) blobParts.push(genericLower);
-    if (execLower) blobParts.push(execLower);
-    for (i = 0; i < categoriesLower.length; i++)
-        if (categoriesLower[i]) blobParts.push(categoriesLower[i]);
-    for (j = 0; j < keywordsLower.length; j++)
-        if (keywordsLower[j]) blobParts.push(keywordsLower[j]);
-    if (commentLower) blobParts.push(commentLower);
+    var nameMask = asciiBitmask(nameLower);
+    var genMask = asciiBitmask(genericLower);
+    var execMask = asciiBitmask(execLower);
+    var commMask = asciiBitmask(commentLower);
+    var catMask = asciiBitmask(catBlob);
+    var kwMask = asciiBitmask(kwBlob);
 
-    var allLower = blobParts.join("\x00");
     app._norm = {
         name: name,
         genericName: genericName,
@@ -495,15 +742,24 @@ function getNormalizedFields(app) {
         commentLower: commentLower,
         categoriesLower: categoriesLower,
         keywordsLower: keywordsLower,
+        catBlob: catBlob,
+        kwBlob: kwBlob,
         allLower: allLower,
-        allMask: asciiBitmask(allLower)
+        nameMask: nameMask,
+        genMask: genMask,
+        execMask: execMask,
+        commMask: commMask,
+        catMask: catMask,
+        kwMask: kwMask,
+        allMask: nameMask | genMask | execMask | commMask | catMask | kwMask,
+        noNewline: allLower.indexOf("\n") === -1 && allLower.indexOf("\r") === -1
     };
     return app._norm;
 }
 
-// Ensure pre-indexed lowercase fields exist even if a caller passed an unprepared object.
+// Ensure pre-indexed lowercase fields and per-field bitmasks exist even if a caller passed an unprepared object.
 function ensureIndexed(app) {
-    if (app.allLower !== undefined)
+    if (app.nameMask !== undefined)
         return app;
     var name = app.name || "";
     var genericName = app.genericName || "";
@@ -511,35 +767,453 @@ function ensureIndexed(app) {
     var comment = app.comment || "";
     var categories = app.categories || [];
     var keywords = app.keywords || [];
-    var nameLower = name.toLowerCase();
-    var genericLower = genericName.toLowerCase();
-    var execLower = exec.toLowerCase();
-    var commentLower = comment.toLowerCase();
-    var categoriesLower = new Array(categories.length);
-    for (var i = 0; i < categories.length; i++)
-        categoriesLower[i] = categories[i] ? String(categories[i]).toLowerCase() : "";
-    var keywordsLower = new Array(keywords.length);
-    for (var j = 0; j < keywords.length; j++)
-        keywordsLower[j] = keywords[j] ? String(keywords[j]).toLowerCase() : "";
-    var blobParts = [];
-    if (nameLower) blobParts.push(nameLower);
-    if (genericLower) blobParts.push(genericLower);
-    if (execLower) blobParts.push(execLower);
-    for (i = 0; i < categoriesLower.length; i++)
-        if (categoriesLower[i]) blobParts.push(categoriesLower[i]);
-    for (j = 0; j < keywordsLower.length; j++)
-        if (keywordsLower[j]) blobParts.push(keywordsLower[j]);
-    if (commentLower) blobParts.push(commentLower);
-    var allLower = blobParts.join("\x00");
+    var nameLower = app.nameLower !== undefined ? app.nameLower : name.toLowerCase();
+    var genericLower = app.genericLower !== undefined ? app.genericLower : genericName.toLowerCase();
+    var execLower = app.execLower !== undefined ? app.execLower : exec.toLowerCase();
+    var commentLower = app.commentLower !== undefined ? app.commentLower : comment.toLowerCase();
+    var categoriesLower = app.categoriesLower;
+    if (!categoriesLower) {
+        categoriesLower = new Array(categories.length);
+        for (var i = 0; i < categories.length; i++)
+            categoriesLower[i] = categories[i] ? String(categories[i]).toLowerCase() : "";
+    }
+    var keywordsLower = app.keywordsLower;
+    if (!keywordsLower) {
+        keywordsLower = new Array(keywords.length);
+        for (var j = 0; j < keywords.length; j++)
+            keywordsLower[j] = keywords[j] ? String(keywords[j]).toLowerCase() : "";
+    }
+    var catBlob = joinLowerList(categoriesLower);
+    var kwBlob = joinLowerList(keywordsLower);
+    var allLower = app.allLower !== undefined
+        ? app.allLower
+        : buildAllLower(nameLower, genericLower, execLower, catBlob, kwBlob, commentLower);
+    var nameMask = asciiBitmask(nameLower);
+    var genMask = asciiBitmask(genericLower);
+    var execMask = asciiBitmask(execLower);
+    var commMask = asciiBitmask(commentLower);
+    var catMask = asciiBitmask(catBlob);
+    var kwMask = asciiBitmask(kwBlob);
+
     app.nameLower = nameLower;
     app.genericLower = genericLower;
     app.execLower = execLower;
     app.commentLower = commentLower;
     app.categoriesLower = categoriesLower;
     app.keywordsLower = keywordsLower;
+    app.catBlob = catBlob;
+    app.kwBlob = kwBlob;
     app.allLower = allLower;
-    app.allMask = asciiBitmask(allLower);
+    app.nameMask = nameMask;
+    app.genMask = genMask;
+    app.execMask = execMask;
+    app.commMask = commMask;
+    app.catMask = catMask;
+    app.kwMask = kwMask;
+    app.allMask = nameMask | genMask | execMask | commMask | catMask | kwMask;
+    app.noNewline = allLower.indexOf("\n") === -1 && allLower.indexOf("\r") === -1;
     return app;
+}
+
+// Build flat ASCII unigram + bigram inverted index (and non-ASCII posting list) for O(candidates) search.
+function getInvertedIndex(applications, normalized) {
+    if (normalized) {
+        if (applications._normInvIdx)
+            return applications._normInvIdx;
+    } else {
+        if (applications._invIdx)
+            return applications._invIdx;
+    }
+
+    var len = applications.length;
+    var unigrams = new Array(64);
+    var bigrams = new Array(4096);
+    var nonAscii = [];
+    var slotTable = _charSlot;
+    var uStamp = _uniStamp;
+    var bStamp = _biStamp;
+
+    for (var i = 0; i < len; i++) {
+        var src = normalized ? getNormalizedFields(applications[i]) : ensureIndexed(applications[i]);
+        var blob = src.allLower;
+        var blen = blob.length;
+        if (blen === 0)
+            continue;
+
+        var epoch = ++_stampEpoch;
+        if (epoch >= 0x3fffffff) {
+            zeroInt32(uStamp);
+            zeroInt32(bStamp);
+            _stampEpoch = 1;
+            epoch = 1;
+        }
+
+        var prevSlot = 0;
+        var hasNonAscii = false;
+        for (var j = 0; j < blen; j++) {
+            var c = blob.charCodeAt(j);
+            if (c < 128) {
+                var s = slotTable[c];
+                if (s !== 0) {
+                    if (uStamp[s] !== epoch) {
+                        uStamp[s] = epoch;
+                        var uList = unigrams[s];
+                        if (uList === undefined)
+                            unigrams[s] = [i];
+                        else
+                            uList.push(i);
+                    }
+                    if (prevSlot !== 0) {
+                        var bi = (prevSlot << 6) | s;
+                        if (bStamp[bi] !== epoch) {
+                            bStamp[bi] = epoch;
+                            var bList = bigrams[bi];
+                            if (bList === undefined)
+                                bigrams[bi] = [i];
+                            else
+                                bList.push(i);
+                        }
+                    }
+                }
+                prevSlot = s;
+            } else {
+                hasNonAscii = true;
+                prevSlot = 0;
+            }
+        }
+        if (hasNonAscii)
+            nonAscii.push(i);
+    }
+
+    var idx = {
+        unigrams: unigrams,
+        bigrams: bigrams,
+        nonAscii: nonAscii
+    };
+    if (normalized)
+        applications._normInvIdx = idx;
+    else
+        applications._invIdx = idx;
+    return idx;
+}
+
+// Intersect two strictly ascending integer arrays.
+function intersectSorted(a, b) {
+    var aLen = a.length;
+    var bLen = b.length;
+    if (aLen === 0 || bLen === 0)
+        return EMPTY_LIST;
+    // Keep the shorter array on the outer side.
+    if (aLen > bLen) {
+        var tmp = a; a = b; b = tmp;
+        var tl = aLen; aLen = bLen; bLen = tl;
+    }
+    var out = [];
+    // Binary search when b is much larger than a; two-pointer scan otherwise.
+    if (bLen > (aLen << 3)) {
+        var lo = 0;
+        for (var k = 0; k < aLen; k++) {
+            var target = a[k];
+            var hi = bLen - 1;
+            if (lo > hi || target > b[hi])
+                break;
+            if (target < b[lo])
+                continue;
+            // Galloping search forward from lo.
+            var step = 1;
+            var bound = lo;
+            while (bound < hi && b[bound] < target) {
+                lo = bound;
+                bound += step;
+                step <<= 1;
+            }
+            if (bound > hi)
+                bound = hi;
+            var l = lo;
+            var r = bound;
+            while (l <= r) {
+                var mid = (l + r) >>> 1;
+                var mv = b[mid];
+                if (mv === target) {
+                    out.push(target);
+                    lo = mid + 1;
+                    break;
+                }
+                if (mv < target)
+                    l = mid + 1;
+                else
+                    r = mid - 1;
+            }
+            if (l > r)
+                lo = l;
+        }
+        return out;
+    }
+
+    var i = 0;
+    var j = 0;
+    while (i < aLen && j < bLen) {
+        var av = a[i];
+        var bv = b[j];
+        if (av === bv) {
+            out.push(av);
+            i++;
+            j++;
+        } else if (av < bv) {
+            i++;
+        } else {
+            j++;
+        }
+    }
+    return out;
+}
+
+// Union two strictly ascending integer arrays.
+function unionSorted(a, b) {
+    var aLen = a.length;
+    var bLen = b.length;
+    if (aLen === 0)
+        return b;
+    if (bLen === 0)
+        return a;
+    if (a === b)
+        return a;
+    var out = [];
+    var i = 0;
+    var j = 0;
+    while (i < aLen && j < bLen) {
+        var av = a[i];
+        var bv = b[j];
+        if (av === bv) {
+            out.push(av);
+            i++;
+            j++;
+        } else if (av < bv) {
+            out.push(av);
+            i++;
+        } else {
+            out.push(bv);
+            j++;
+        }
+    }
+    while (i < aLen) out.push(a[i++]);
+    while (j < bLen) out.push(b[j++]);
+    return out;
+}
+
+function getMatcherCandidates(matcher, invIdx, caseSensitive) {
+    var kind = matcher.kind;
+    if (kind === "regex")
+        return null;
+
+    var ln = matcher.lowerNeedle;
+    var len = ln.length;
+    if (len === 0)
+        return null;
+
+    var slotTable = _charSlot;
+    var unigrams = invIdx.unigrams;
+    var bigrams = invIdx.bigrams;
+    var best1 = null;
+    var best2 = null;
+    var hasNonAscii = false;
+    var i, c, s, list;
+
+    if (kind === "normal" || kind === "prefix") {
+        var prevSlot = 0;
+        var sawBigram = false;
+        for (i = 0; i < len; i++) {
+            c = ln.charCodeAt(i);
+            if (c < 128) {
+                s = slotTable[c];
+                if (s !== 0 && prevSlot !== 0) {
+                    sawBigram = true;
+                    list = bigrams[(prevSlot << 6) | s];
+                    if (list === undefined)
+                        return EMPTY_LIST;
+                    if (best1 === null) {
+                        best1 = list;
+                    } else if (list !== best1) {
+                        if (list.length < best1.length) {
+                            best2 = best1;
+                            best1 = list;
+                        } else if (best2 === null || (list !== best2 && list.length < best2.length)) {
+                            best2 = list;
+                        }
+                    }
+                }
+                prevSlot = s;
+            } else {
+                hasNonAscii = true;
+                prevSlot = 0;
+            }
+        }
+
+        if (!sawBigram) {
+            for (i = 0; i < len; i++) {
+                c = ln.charCodeAt(i);
+                if (c < 128) {
+                    s = slotTable[c];
+                    if (s !== 0) {
+                        list = unigrams[s];
+                        if (list === undefined)
+                            return EMPTY_LIST;
+                        if (best1 === null) {
+                            best1 = list;
+                        } else if (list !== best1) {
+                            if (list.length < best1.length) {
+                                best2 = best1;
+                                best1 = list;
+                            } else if (best2 === null || (list !== best2 && list.length < best2.length)) {
+                                best2 = list;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (kind === "fuzzy") {
+        for (i = 0; i < len; i++) {
+            c = ln.charCodeAt(i);
+            if (c < 128) {
+                s = slotTable[c];
+                if (s !== 0) {
+                    list = unigrams[s];
+                    if (list === undefined)
+                        return EMPTY_LIST;
+                    if (best1 === null) {
+                        best1 = list;
+                    } else if (list !== best1) {
+                        if (list.length < best1.length) {
+                            best2 = best1;
+                            best1 = list;
+                        } else if (best2 === null || (list !== best2 && list.length < best2.length)) {
+                            best2 = list;
+                        }
+                    }
+                }
+            } else {
+                hasNonAscii = true;
+            }
+        }
+    }
+
+    if (hasNonAscii && !caseSensitive) {
+        var na = invIdx.nonAscii;
+        if (na.length === 0)
+            return EMPTY_LIST;
+        if (best1 === null) {
+            best1 = na;
+        } else if (na.length < best1.length) {
+            best2 = best1;
+            best1 = na;
+        } else if (best2 === null || na.length < best2.length) {
+            best2 = na;
+        }
+    }
+
+    if (best1 === null)
+        return null;
+    if (best2 !== null && best1.length > 24)
+        return intersectSorted(best1, best2);
+    return best1;
+}
+
+function selectCandidates(tokens, applications, normalizeMatch, caseSensitive) {
+    if (applications._indexedByName !== true || applications.length === 0)
+        return null;
+
+    var invIdx = getInvertedIndex(applications, normalizeMatch);
+    var best1 = null;
+    var best2 = null;
+    var tLen = tokens.length;
+
+    for (var t = 0; t < tLen; t++) {
+        var token = tokens[t];
+        if (token.invert !== 0)
+            continue;
+        var c1 = getMatcherCandidates(token.primary, invIdx, caseSensitive);
+        var cand;
+        if (token.layout !== null) {
+            var c2 = getMatcherCandidates(token.layout, invIdx, caseSensitive);
+            if (c1 === null || c2 === null)
+                cand = null;
+            else if (c1.length === 0)
+                cand = c2;
+            else if (c2.length === 0)
+                cand = c1;
+            else
+                cand = unionSorted(c1, c2);
+        } else {
+            cand = c1;
+        }
+
+        if (cand === null)
+            continue;
+        if (cand.length === 0)
+            return EMPTY_LIST;
+        if (best1 === null) {
+            best1 = cand;
+        } else if (cand !== best1) {
+            if (cand.length < best1.length) {
+                best2 = best1;
+                best1 = cand;
+            } else if (best2 === null || (cand !== best2 && cand.length < best2.length)) {
+                best2 = cand;
+            }
+        }
+    }
+
+    if (best1 === null)
+        return null;
+    if (best2 !== null && best1.length > 24)
+        return intersectSorted(best1, best2);
+    return best1;
+}
+
+// Resolve historyMap into O(1) typed arrays on indexed applications (O(|historyMap|) instead of O(N)).
+function prepareHistoryStamps(applications, historyMap) {
+    if (!historyMap)
+        return 0;
+    var hasAny = false;
+    var k;
+    for (k in historyMap) {
+        hasAny = true;
+        break;
+    }
+    if (!hasAny)
+        return 0;
+
+    var idMap = applications._idMap;
+    var hStamp = applications._histStamp;
+    var hVal = applications._histVal;
+    var epoch = ++applications._histEpoch;
+    if (epoch >= 0x3fffffff) {
+        zeroInt32(hStamp);
+        applications._histEpoch = 1;
+        epoch = 1;
+    }
+
+    for (k in historyMap) {
+        var mapped = idMap[k];
+        if (mapped === undefined)
+            continue;
+        if (typeof mapped === "number") {
+            if (hStamp[mapped] !== epoch) {
+                hStamp[mapped] = epoch;
+                hVal[mapped] = historySortIndex(applications[mapped], historyMap);
+            }
+        } else {
+            for (var m = 0; m < mapped.length; m++) {
+                var idx = mapped[m];
+                if (hStamp[idx] !== epoch) {
+                    hStamp[idx] = epoch;
+                    hVal[idx] = historySortIndex(applications[idx], historyMap);
+                }
+            }
+        }
+    }
+    return epoch;
 }
 
 function resolveMatchFields(options) {
@@ -568,27 +1242,26 @@ function matchAndRankApp(tokens, app, fields, caseSensitive, normalizeMatch, nee
         var token = tokens[t];
 
         if (token.invert === 0) {
-            // Fast bitmask + single-blob rejection across all fields combined.
-            if (!caseSensitive) {
-                if (!blobMightMatch(token.primary, blob, blobMask) &&
-                    (!token.layout || !blobMightMatch(token.layout, blob, blobMask))) {
-                    return -1;
-                }
+            // Fast bitmask + single-blob rejection across all fields combined (works for caseSensitive too via lowerNeedle).
+            if (!blobMightMatch(token.primary, blob, blobMask) &&
+                (!token.layout || !blobMightMatch(token.layout, blob, blobMask))) {
+                return -1;
             }
 
-            // Check fields in priority rank order and short-circuit on the first match.
+            // Check fields in priority rank order with per-field bitmask gating and short-circuit on first match.
+            var nn = src.noNewline === true;
             var rank = -1;
-            if (fields.name && nameH && matchSingleValue(token, nameH, src.name))
+            if (fields.name && nameH && matchSingleValueMasked(token, nameH, src.name, src.nameMask, nn))
                 rank = 0;
-            else if (fields.generic && genH && matchSingleValue(token, genH, src.genericName))
+            else if (fields.generic && genH && matchSingleValueMasked(token, genH, src.genericName, src.genMask, nn))
                 rank = 1;
-            else if (fields.keywords && kwH.length && matchValueList(token, kwH, src.keywords))
+            else if (fields.keywords && kwH.length && matchValueListMasked(token, kwH, src.keywords, src.kwBlob, src.kwMask, nn))
                 rank = 2;
-            else if (fields.categories && catH.length && matchValueList(token, catH, src.categories))
+            else if (fields.categories && catH.length && matchValueListMasked(token, catH, src.categories, src.catBlob, src.catMask, nn))
                 rank = 3;
-            else if (fields.comment && commH && matchSingleValue(token, commH, src.comment))
+            else if (fields.comment && commH && matchSingleValueMasked(token, commH, src.comment, src.commMask, nn))
                 rank = 4;
-            else if (fields.exec && execH && matchSingleValue(token, execH, src.exec))
+            else if (fields.exec && execH && matchSingleValueMasked(token, execH, src.exec, src.execMask, nn))
                 rank = 5;
 
             if (rank === -1)
@@ -678,21 +1351,45 @@ function prepareQueryPattern(pattern, caseSensitive) {
     var cmp = caseSensitive ? str : str.toLowerCase();
     var clean = cmp.replace(/\s+/g, "");
     var codes = null;
+    var cmpCodes = null;
+    var i;
     if (!astral) {
         codes = new Int32Array(clean.length);
-        for (var i = 0; i < clean.length; i++)
+        for (i = 0; i < clean.length; i++)
             codes[i] = clean.charCodeAt(i);
+        if (clean === cmp) {
+            cmpCodes = codes;
+        } else {
+            cmpCodes = new Int32Array(cmp.length);
+            for (i = 0; i < cmp.length; i++)
+                cmpCodes[i] = cmp.charCodeAt(i);
+        }
+    }
+    var singleCleanBit = 0;
+    if (!caseSensitive && clean.length === 1) {
+        var c0 = clean.charCodeAt(0);
+        if (c0 >= 97 && c0 <= 122)
+            singleCleanBit = 1 << (c0 - 97);
+    }
+    var singleCmpBit = 0;
+    if (!caseSensitive && cmp.length === 1) {
+        var cc0 = cmp.charCodeAt(0);
+        if (cc0 >= 97 && cc0 <= 122)
+            singleCmpBit = 1 << (cc0 - 97);
     }
     return {
         raw: str,
         cmp: cmp,
         clean: clean,
         codes: codes,
+        cmpCodes: cmpCodes,
+        singleCleanBit: singleCleanBit,
+        singleCmpBit: singleCmpBit,
         astral: astral
     };
 }
 
-// Lazily build per-app BMP character codes + boundary bonus table for fzf scoring.
+// Lazily build per-app BMP character codes + boundary bonus table for fzf & levenshtein scoring.
 function getAppFzfData(app) {
     if (app._fzf !== undefined)
         return app._fzf;
@@ -726,24 +1423,48 @@ function getAppFzfData(app) {
 
 function fuzzyEvaluatePrepared(pat, app, caseSensitive) {
     if (!pat.astral) {
+        var plen = pat.codes.length;
+        if (plen === 0)
+            return 0;
+        // Exact O(1) rejection for single ASCII letter not present in app.name.
+        if (pat.singleCleanBit !== 0 && app.nameMask !== undefined && (app.nameMask & pat.singleCleanBit) === 0) {
+            if ((app.name || "").length <= FUZZY_SCORER_MAX_LENGTH)
+                return -MIN_SCORE;
+        }
         var fzf = getAppFzfData(app);
         if (fzf !== null) {
             var slen = fzf.len;
-            var plen = pat.codes.length;
-            if (plen === 0)
-                return 0;
             var sCodes = caseSensitive ? fzf.codesCs : fzf.codesLo;
             var bonuses = fzf.bonuses;
             var pCodes = pat.codes;
+            var pc0 = pCodes[0];
+            var si;
+
+            // Single-character fast path: pure 31-bit SMI arithmetic, zero DP writes, zero int32 overflow.
+            if (plen === 1) {
+                var best1 = -1000000000;
+                var lastIdx = slen - 1;
+                for (si = 0; si < slen; si++) {
+                    if (pc0 === sCodes[si]) {
+                        var sc1 = LEADING_GAP_SCORE * si + (bonuses[si] << 1) + GAP_SCORE * (lastIdx - si);
+                        if (sc1 > best1)
+                            best1 = sc1;
+                    }
+                }
+                return best1 === -1000000000 ? -MIN_SCORE : -best1;
+            }
+
+            // Use SMI-safe sentinel (-1000000000) inside DP so adding GAP_SCORE never overflows 32-bit int.
+            // Worst valid score for slen <= 256 is >= -1280, far above -500000000.
+            var NEG_INF = -1000000000;
             var dp = _fzfDp;
             for (var d = 0; d < slen; d++)
-                dp[d] = MIN_SCORE;
+                dp[d] = NEG_INF;
 
             // First pattern char (pfirst=true, pstart=true -> multiplier = 2).
-            var pc0 = pCodes[0];
-            for (var si = 0; si < slen; si++) {
+            for (si = 0; si < slen; si++) {
                 if (pc0 === sCodes[si])
-                    dp[si] = LEADING_GAP_SCORE * si + bonuses[si] * PATTERN_START_MULTIPLIER;
+                    dp[si] = LEADING_GAP_SCORE * si + (bonuses[si] << 1);
             }
 
             // Remaining pattern chars (pfirst=false, pstart=false -> multiplier = 1).
@@ -751,7 +1472,7 @@ function fuzzyEvaluatePrepared(pat, app, caseSensitive) {
                 var pc = pCodes[pi];
                 var uleft = 0;
                 var ulefts = 0;
-                var lefts = MIN_SCORE;
+                var lefts = NEG_INF;
 
                 for (si = 0; si < slen; si++) {
                     var left = dp[si];
@@ -763,7 +1484,7 @@ function fuzzyEvaluatePrepared(pat, app, caseSensitive) {
                         var c2 = ulefts + bonuses[si];
                         dp[si] = c1 > c2 ? c1 : c2;
                     } else {
-                        dp[si] = MIN_SCORE;
+                        dp[si] = NEG_INF;
                     }
 
                     uleft = left;
@@ -771,16 +1492,90 @@ function fuzzyEvaluatePrepared(pat, app, caseSensitive) {
                 }
             }
 
-            var finalLefts = MIN_SCORE;
+            var finalLefts = NEG_INF;
             for (si = 0; si < slen; si++) {
                 var fg = finalLefts + GAP_SCORE;
                 var curDp = dp[si];
                 finalLefts = fg > curDp ? fg : curDp;
             }
-            return -finalLefts;
+            return finalLefts <= -500000000 ? (-MIN_SCORE - (finalLefts - NEG_INF)) : -finalLefts;
         }
     }
     return fuzzyEvaluate(pat.raw, app.name || "", caseSensitive);
+}
+
+// Fast prepared Levenshtein using precomputed Int32Array char codes + prefix/suffix stripping + 1-char O(1).
+function levenshteinPrepared(pat, app, caseSensitive) {
+    if (!pat.astral) {
+        var nCodes = pat.cmpCodes;
+        var nLen = nCodes.length;
+        if (pat.singleCmpBit !== 0 && app.nameMask !== undefined && app.noSurrogateName === true) {
+            var hl0 = app.name.length;
+            if (hl0 === 0)
+                return 1;
+            return (app.nameMask & pat.singleCmpBit) !== 0 ? hl0 - 1 : hl0;
+        }
+        var fzf = getAppFzfData(app);
+        if (fzf !== null) {
+            var hLen = fzf.len;
+            if (nLen === 0)
+                return hLen;
+            if (hLen === 0)
+                return nLen;
+            var hCodes = caseSensitive ? fzf.codesCs : fzf.codesLo;
+            if (nLen === 1) {
+                var tc = nCodes[0];
+                for (var k = 0; k < hLen; k++) {
+                    if (hCodes[k] === tc)
+                        return hLen - 1;
+                }
+                return hLen;
+            }
+
+            // Strip common prefix and suffix.
+            var start = 0;
+            var minLen = nLen < hLen ? nLen : hLen;
+            while (start < minLen && nCodes[start] === hCodes[start])
+                start++;
+            var nEnd = nLen;
+            var hEnd = hLen;
+            while (nEnd > start && hEnd > start && nCodes[nEnd - 1] === hCodes[hEnd - 1]) {
+                nEnd--;
+                hEnd--;
+            }
+
+            var m = nEnd - start;
+            var n = hEnd - start;
+            if (m === 0)
+                return n;
+            if (n === 0)
+                return m;
+
+            if (_levColumn.length <= m)
+                _levColumn = new Int32Array(m + 64);
+            var col = _levColumn;
+            var y;
+            for (y = 0; y <= m; y++)
+                col[y] = y;
+
+            for (var x = 1; x <= n; x++) {
+                var hc = hCodes[start + x - 1];
+                col[0] = x;
+                var lastdiag = x - 1;
+                for (y = 1; y <= m; y++) {
+                    var olddiag = col[y];
+                    var ins = olddiag + 1;
+                    var del = col[y - 1] + 1;
+                    var sub = lastdiag + (nCodes[start + y - 1] === hc ? 0 : 1);
+                    var mn = ins < del ? ins : del;
+                    col[y] = mn < sub ? mn : sub;
+                    lastdiag = olddiag;
+                }
+            }
+            return col[m];
+        }
+    }
+    return levenshtein(pat.raw, app.name || "", caseSensitive);
 }
 
 // helper.c rofi_scorer_fuzzy_evaluate (sorting-method fzf)
@@ -925,6 +1720,9 @@ function levenshtein(needle, haystack, caseSensitive) {
 
         var nCmp = caseSensitive ? nStr : nStr.toLowerCase();
         var hCmp = caseSensitive ? hStr : hStr.toLowerCase();
+
+        if (nLen === 1)
+            return hCmp.indexOf(nCmp) !== -1 ? hLen - 1 : hLen;
 
         if (_levColumn.length <= nLen)
             _levColumn = new Int32Array(nLen + 64);
@@ -1155,24 +1953,26 @@ function prepareApplication(entry) {
     var genericLower = genericName.toLowerCase();
     var execLower = exec.toLowerCase();
     var commentLower = comment.toLowerCase();
-    var categoriesLower = new Array(categories.length);
-    for (var i = 0; i < categories.length; i++)
+    var catLen = categories.length;
+    var categoriesLower = new Array(catLen);
+    for (var i = 0; i < catLen; i++)
         categoriesLower[i] = categories[i] ? String(categories[i]).toLowerCase() : "";
-    var keywordsLower = new Array(keywords.length);
-    for (var j = 0; j < keywords.length; j++)
+    var kwLen = keywords.length;
+    var keywordsLower = new Array(kwLen);
+    for (var j = 0; j < kwLen; j++)
         keywordsLower[j] = keywords[j] ? String(keywords[j]).toLowerCase() : "";
 
-    var blobParts = [];
-    if (nameLower) blobParts.push(nameLower);
-    if (genericLower) blobParts.push(genericLower);
-    if (execLower) blobParts.push(execLower);
-    for (i = 0; i < categoriesLower.length; i++)
-        if (categoriesLower[i]) blobParts.push(categoriesLower[i]);
-    for (j = 0; j < keywordsLower.length; j++)
-        if (keywordsLower[j]) blobParts.push(keywordsLower[j]);
-    if (commentLower) blobParts.push(commentLower);
+    var catBlob = joinLowerList(categoriesLower);
+    var kwBlob = joinLowerList(keywordsLower);
+    var allLower = buildAllLower(nameLower, genericLower, execLower, catBlob, kwBlob, commentLower);
 
-    var allLower = blobParts.join("\x00");
+    var nameMask = asciiBitmask(nameLower);
+    var genMask = asciiBitmask(genericLower);
+    var execMask = asciiBitmask(execLower);
+    var commMask = asciiBitmask(commentLower);
+    var catMask = asciiBitmask(catBlob);
+    var kwMask = asciiBitmask(kwBlob);
+
     var id = entry.id || "";
     var slashAt = id.lastIndexOf("/");
     var idBase = slashAt >= 0 ? id.slice(slashAt + 1) : id;
@@ -1191,8 +1991,18 @@ function prepareApplication(entry) {
         commentLower: commentLower,
         categoriesLower: categoriesLower,
         keywordsLower: keywordsLower,
+        catBlob: catBlob,
+        kwBlob: kwBlob,
         allLower: allLower,
-        allMask: asciiBitmask(allLower),
+        nameMask: nameMask,
+        genMask: genMask,
+        execMask: execMask,
+        commMask: commMask,
+        catMask: catMask,
+        kwMask: kwMask,
+        allMask: nameMask | genMask | execMask | commMask | catMask | kwMask,
+        noNewline: allLower.indexOf("\n") === -1 && allLower.indexOf("\r") === -1,
+        noSurrogateName: !hasSurrogate(name),
         id: id,
         idDesktop: idDesktop,
         idBase: idBase,
@@ -1209,23 +2019,52 @@ function prepareApplication(entry) {
     };
 }
 
-// Pre-sorts prepared apps by name once and stamps nameOrder ranks, enabling O(N) bucketed search without per-keystroke sorting.
+function addIdMapKey(idMap, key, idx) {
+    if (!key)
+        return;
+    var existing = idMap[key];
+    if (existing === undefined) {
+        idMap[key] = idx;
+    } else if (typeof existing === "number") {
+        if (existing !== idx)
+            idMap[key] = [existing, idx];
+    } else {
+        existing.push(idx);
+    }
+}
+
+// Pre-sorts prepared apps by name once, stamps nameOrder ranks, and prepares O(1) history lookup map.
 function indexApplications(preparedApps) {
     var sorted = preparedApps.slice();
     var len = sorted.length;
+    var idMap = {};
     if (len > 0) {
         sorted.sort(function(a, b) {
             return compareNames(a.name, b.name);
         });
         var rank = 0;
-        sorted[0].nameOrder = 0;
+        var a0 = sorted[0];
+        a0.nameOrder = 0;
+        addIdMapKey(idMap, a0.id, 0);
+        addIdMapKey(idMap, a0.idDesktop, 0);
+        addIdMapKey(idMap, a0.idBase, 0);
         for (var i = 1; i < len; i++) {
-            if (compareNames(sorted[i - 1].name, sorted[i].name) !== 0)
+            var cur = sorted[i];
+            if (compareNames(sorted[i - 1].name, cur.name) !== 0)
                 rank = i;
-            sorted[i].nameOrder = rank;
+            cur.nameOrder = rank;
+            addIdMapKey(idMap, cur.id, i);
+            addIdMapKey(idMap, cur.idDesktop, i);
+            addIdMapKey(idMap, cur.idBase, i);
         }
     }
     sorted._indexedByName = true;
+    sorted._idMap = idMap;
+    sorted._histStamp = new Int32Array(len);
+    sorted._histVal = new Int32Array(len);
+    sorted._histEpoch = 0;
+    sorted._invIdx = null;
+    sorted._normInvIdx = null;
     return sorted;
 }
 
@@ -1323,32 +2162,160 @@ function search(query, applications, options) {
     };
 
     var tokens = createTokens(trimmed, tokenOptions);
-    if (tokens.length === 0)
+    var tokenCount = tokens.length;
+    if (tokenCount === 0)
         return [];
 
     var appLen = applications.length;
-    var i, r, k;
+    if (appLen === 0)
+        return [];
 
-    // Ultra-fast O(N) bucketed path when apps are pre-sorted by nameOrder and distance sorting is off.
-    if (!sort && applications._indexedByName === true) {
+    var isIndexed = applications._indexedByName === true;
+    var cands = isIndexed ? selectCandidates(tokens, applications, normalizeMatch, caseSensitive) : null;
+    if (cands !== null && cands.length === 0)
+        return [];
+
+    var iterLen = cands !== null ? cands.length : appLen;
+    var i, r, k, appIdx;
+
+    // Ultra-fast O(candidates) bucketed path when apps are pre-sorted by nameOrder and distance sorting is off.
+    if (!sort && isIndexed) {
+        var histEpoch = (preferNameMatch || useDrunHistory) ? prepareHistoryStamps(applications, historyMap) : 0;
+        var hStamp = applications._histStamp;
+        var hVal = applications._histVal;
+
+        // Check if we can use zero-call inlined fast paths for single positive token (no layout).
+        var fastSingleNormal = (matchingMethod === "normal" && !caseSensitive && !normalizeMatch && tokenCount === 1
+            && tokens[0].invert === 0 && tokens[0].layout === null && tokens[0].primary.canListBlob);
+        var fastSingleFuzzy = (matchingMethod === "fuzzy" && !caseSensitive && !normalizeMatch && tokenCount === 1
+            && tokens[0].invert === 0 && tokens[0].layout === null && tokens[0].primary.needleChars !== null);
+
         if (preferNameMatch) {
-            // 7 buckets: ranks 0..5 + 999 (index 6). Non-history apps are already in exact sorted order!
             var h0 = [], h1 = [], h2 = [], h3 = [], h4 = [], h5 = [], h6 = [];
             var p0 = [], p1 = [], p2 = [], p3 = [], p4 = [], p5 = [], p6 = [];
             var hBuckets = [h0, h1, h2, h3, h4, h5, h6];
             var pBuckets = [p0, p1, p2, p3, p4, p5, p6];
 
-            for (i = 0; i < appLen; i++) {
-                var appB = applications[i];
-                var rankB = matchAndRankApp(tokens, appB, fields, caseSensitive, normalizeMatch, true);
-                if (rankB === -1)
-                    continue;
-                var bIdx = rankB <= 5 ? rankB : 6;
-                var hIdx = historyMap ? historySortIndex(appB, historyMap) : -1;
-                if (hIdx >= 0)
-                    hBuckets[bIdx].push({ app: appB, hist: hIdx });
-                else
-                    pBuckets[bIdx].push(returnResults ? appB.result : appB.entry);
+            if (fastSingleNormal) {
+                var pm = tokens[0].primary;
+                var needle = pm.needle;
+                var mask = pm.mask;
+                var sBit = pm.singleLetterBit;
+                var fName = fields.name;
+                var fGen = fields.generic;
+                var fKw = fields.keywords;
+                var fCat = fields.categories;
+                var fComm = fields.comment;
+                var fExec = fields.exec;
+
+                if (sBit !== 0) {
+                    // Exact 1-letter a-z bitmask fast path: ZERO indexOf calls!
+                    for (i = 0; i < iterLen; i++) {
+                        appIdx = cands !== null ? cands[i] : i;
+                        var appS = applications[appIdx];
+                        var rankS = -1;
+                        if (fName && (appS.nameMask & sBit) !== 0)
+                            rankS = 0;
+                        else if (fGen && (appS.genMask & sBit) !== 0)
+                            rankS = 1;
+                        else if (fKw && (appS.kwMask & sBit) !== 0)
+                            rankS = 2;
+                        else if (fCat && (appS.catMask & sBit) !== 0)
+                            rankS = 3;
+                        else if (fComm && (appS.commMask & sBit) !== 0)
+                            rankS = 4;
+                        else if (fExec && (appS.execMask & sBit) !== 0)
+                            rankS = 5;
+                        else
+                            continue;
+
+                        if (histEpoch !== 0 && hStamp[appIdx] === histEpoch)
+                            hBuckets[rankS].push({ app: appS, hist: hVal[appIdx] });
+                        else
+                            pBuckets[rankS].push(returnResults ? appS.result : appS.entry);
+                    }
+                } else {
+                    for (i = 0; i < iterLen; i++) {
+                        appIdx = cands !== null ? cands[i] : i;
+                        var appF = applications[appIdx];
+                        if (mask !== 0 && (appF.allMask & mask) !== mask)
+                            continue;
+                        var rankF = -1;
+                        if (fName && (mask === 0 || (appF.nameMask & mask) === mask) && appF.nameLower.indexOf(needle) !== -1)
+                            rankF = 0;
+                        else if (fGen && (mask === 0 || (appF.genMask & mask) === mask) && appF.genericLower.indexOf(needle) !== -1)
+                            rankF = 1;
+                        else if (fKw && (mask === 0 || (appF.kwMask & mask) === mask) && appF.kwBlob.indexOf(needle) !== -1)
+                            rankF = 2;
+                        else if (fCat && (mask === 0 || (appF.catMask & mask) === mask) && appF.catBlob.indexOf(needle) !== -1)
+                            rankF = 3;
+                        else if (fComm && (mask === 0 || (appF.commMask & mask) === mask) && appF.commentLower.indexOf(needle) !== -1)
+                            rankF = 4;
+                        else if (fExec && (mask === 0 || (appF.execMask & mask) === mask) && appF.execLower.indexOf(needle) !== -1)
+                            rankF = 5;
+                        else
+                            continue;
+
+                        if (histEpoch !== 0 && hStamp[appIdx] === histEpoch)
+                            hBuckets[rankF].push({ app: appF, hist: hVal[appIdx] });
+                        else
+                            pBuckets[rankF].push(returnResults ? appF.result : appF.entry);
+                    }
+                }
+            } else if (fastSingleFuzzy) {
+                var fpm = tokens[0].primary;
+                var fChars = fpm.needleChars;
+                var fMask = fpm.mask;
+                var fzName = fields.name;
+                var fzGen = fields.generic;
+                var fzKw = fields.keywords;
+                var fzCat = fields.categories;
+                var fzComm = fields.comment;
+                var fzExec = fields.exec;
+
+                for (i = 0; i < iterLen; i++) {
+                    appIdx = cands !== null ? cands[i] : i;
+                    var appZ = applications[appIdx];
+                    if (fMask !== 0 && (appZ.allMask & fMask) !== fMask)
+                        continue;
+                    var rankZ;
+                    if (appZ.noNewline === true) {
+                        rankZ = -1;
+                        if (fzName && (fMask === 0 || (appZ.nameMask & fMask) === fMask) && isSubsequenceChars(fChars, appZ.nameLower))
+                            rankZ = 0;
+                        else if (fzGen && (fMask === 0 || (appZ.genMask & fMask) === fMask) && isSubsequenceChars(fChars, appZ.genericLower))
+                            rankZ = 1;
+                        else if (fzKw && (fMask === 0 || (appZ.kwMask & fMask) === fMask) && isSubsequenceChars(fChars, appZ.kwBlob) && anySubsequenceChars(fChars, appZ.keywordsLower))
+                            rankZ = 2;
+                        else if (fzCat && (fMask === 0 || (appZ.catMask & fMask) === fMask) && isSubsequenceChars(fChars, appZ.catBlob) && anySubsequenceChars(fChars, appZ.categoriesLower))
+                            rankZ = 3;
+                        else if (fzComm && (fMask === 0 || (appZ.commMask & fMask) === fMask) && isSubsequenceChars(fChars, appZ.commentLower))
+                            rankZ = 4;
+                        else if (fzExec && (fMask === 0 || (appZ.execMask & fMask) === fMask) && isSubsequenceChars(fChars, appZ.execLower))
+                            rankZ = 5;
+                    } else {
+                        rankZ = matchAndRankApp(tokens, appZ, fields, false, false, true);
+                    }
+                    if (rankZ === -1)
+                        continue;
+                    if (histEpoch !== 0 && hStamp[appIdx] === histEpoch)
+                        hBuckets[rankZ].push({ app: appZ, hist: hVal[appIdx] });
+                    else
+                        pBuckets[rankZ].push(returnResults ? appZ.result : appZ.entry);
+                }
+            } else {
+                for (i = 0; i < iterLen; i++) {
+                    appIdx = cands !== null ? cands[i] : i;
+                    var appB = applications[appIdx];
+                    var rankB = matchAndRankApp(tokens, appB, fields, caseSensitive, normalizeMatch, true);
+                    if (rankB === -1)
+                        continue;
+                    var bIdx = rankB <= 5 ? rankB : 6;
+                    if (histEpoch !== 0 && hStamp[appIdx] === histEpoch)
+                        hBuckets[bIdx].push({ app: appB, hist: hVal[appIdx] });
+                    else
+                        pBuckets[bIdx].push(returnResults ? appB.result : appB.entry);
+                }
             }
 
             var outB = [];
@@ -1373,17 +2340,15 @@ function search(query, applications, options) {
         // preferNameMatch === false: history first (if enabled), then nameOrder (already sorted).
         var histOnly = [];
         var plainOnly = [];
-        var checkHist = useDrunHistory && historyMap;
-        for (i = 0; i < appLen; i++) {
-            var appP = applications[i];
+        var checkHist = useDrunHistory && histEpoch !== 0;
+        for (i = 0; i < iterLen; i++) {
+            appIdx = cands !== null ? cands[i] : i;
+            var appP = applications[appIdx];
             if (matchAndRankApp(tokens, appP, fields, caseSensitive, normalizeMatch, false) === -1)
                 continue;
-            if (checkHist) {
-                var hP = historySortIndex(appP, historyMap);
-                if (hP >= 0) {
-                    histOnly.push({ app: appP, hist: hP });
-                    continue;
-                }
+            if (checkHist && hStamp[appIdx] === histEpoch) {
+                histOnly.push({ app: appP, hist: hVal[appIdx] });
+                continue;
             }
             plainOnly.push(returnResults ? appP.result : appP.entry);
         }
@@ -1404,22 +2369,90 @@ function search(query, applications, options) {
         return outP;
     }
 
-    var needRank = !sort && preferNameMatch;
     var useFzf = sortingMethod === "fzf";
     var remappedQuery = sort ? remapRussianKeyboard(trimmed) : trimmed;
     var hasRemapped = sort && remappedQuery !== trimmed;
-    var patMain = sort && useFzf ? prepareQueryPattern(trimmed, caseSensitive) : null;
-    var patRemap = hasRemapped && useFzf ? prepareQueryPattern(remappedQuery, caseSensitive) : null;
+    var patMain = sort ? prepareQueryPattern(trimmed, caseSensitive) : null;
+    var patRemap = hasRemapped ? prepareQueryPattern(remappedQuery, caseSensitive) : null;
 
+    // Zero-allocation native numeric sort when sort === true on indexed apps (appLen <= 65536).
+    if (sort && isIndexed && appLen <= 65536) {
+        if (_sortKeys.length < iterLen)
+            _sortKeys = new Float64Array(iterLen + 128);
+        var keys = _sortKeys;
+        var count = 0;
+        var sortSingleBit = (matchingMethod === "normal" && !caseSensitive && !normalizeMatch && tokenCount === 1
+            && tokens[0].invert === 0 && tokens[0].layout === null) ? tokens[0].primary.singleLetterBit : 0;
+        var sfName = fields.name;
+        var sfGen = fields.generic;
+        var sfKw = fields.keywords;
+        var sfCat = fields.categories;
+        var sfComm = fields.comment;
+        var sfExec = fields.exec;
+
+        for (i = 0; i < iterLen; i++) {
+            appIdx = cands !== null ? cands[i] : i;
+            var appSrt = applications[appIdx];
+            if (sortSingleBit !== 0) {
+                var matchedBit = (sfName && (appSrt.nameMask & sortSingleBit) !== 0)
+                    || (sfGen && (appSrt.genMask & sortSingleBit) !== 0)
+                    || (sfKw && (appSrt.kwMask & sortSingleBit) !== 0)
+                    || (sfCat && (appSrt.catMask & sortSingleBit) !== 0)
+                    || (sfComm && (appSrt.commMask & sortSingleBit) !== 0)
+                    || (sfExec && (appSrt.execMask & sortSingleBit) !== 0);
+                if (!matchedBit)
+                    continue;
+            } else if (matchAndRankApp(tokens, appSrt, fields, caseSensitive, normalizeMatch, false) === -1) {
+                continue;
+            }
+
+            var dist;
+            if (useFzf) {
+                dist = fuzzyEvaluatePrepared(patMain, appSrt, caseSensitive);
+                if (hasRemapped) {
+                    var remFzf = fuzzyEvaluatePrepared(patRemap, appSrt, caseSensitive);
+                    if (remFzf < dist)
+                        dist = remFzf;
+                }
+            } else {
+                dist = levenshteinPrepared(patMain, appSrt, caseSensitive);
+                if (hasRemapped) {
+                    var remLev = levenshteinPrepared(patRemap, appSrt, caseSensitive);
+                    if (remLev < dist)
+                        dist = remLev;
+                }
+            }
+            // Pack (distance + 2^31) in high bits and appIdx (already nameOrder-sorted) in low 16 bits.
+            keys[count++] = (dist + 2147483648) * 65536 + appIdx;
+        }
+
+        if (count === 0)
+            return [];
+        if (count > 1)
+            sortFloat64Prefix(keys, count);
+
+        var outS = new Array(count);
+        if (returnResults) {
+            for (r = 0; r < count; r++)
+                outS[r] = applications[keys[r] % 65536].result;
+        } else {
+            for (k = 0; k < count; k++)
+                outS[k] = applications[keys[k] % 65536].entry;
+        }
+        return outS;
+    }
+
+    var needRank = !sort && preferNameMatch;
     var results = [];
 
-    for (i = 0; i < appLen; i++) {
-        var app = applications[i];
+    for (i = 0; i < iterLen; i++) {
+        appIdx = cands !== null ? cands[i] : i;
+        var app = applications[appIdx];
         var fieldRank = matchAndRankApp(tokens, app, fields, caseSensitive, normalizeMatch, needRank);
         if (fieldRank === -1)
             continue;
 
-        var distance = i;
+        var distance = appIdx;
         if (sort) {
             if (useFzf) {
                 distance = fuzzyEvaluatePrepared(patMain, app, caseSensitive);
@@ -1429,10 +2462,9 @@ function search(query, applications, options) {
                         distance = remappedFzf;
                 }
             } else {
-                var sortText = app.name || "";
-                distance = levenshtein(trimmed, sortText, caseSensitive);
+                distance = levenshteinPrepared(patMain, app, caseSensitive);
                 if (hasRemapped) {
-                    var remappedDist = levenshtein(remappedQuery, sortText, caseSensitive);
+                    var remappedDist = levenshteinPrepared(patRemap, app, caseSensitive);
                     if (remappedDist < distance)
                         distance = remappedDist;
                 }

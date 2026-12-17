@@ -150,3 +150,51 @@ test("indexApplications and returnResults match unindexed search across modes", 
         ["cafe.desktop", "firefox.desktop", "helper.desktop"]
     );
 });
+
+test("inverted index and fast paths match unindexed search across all modes", () => {
+    const entries = [
+        { id: "firefox.desktop", name: "Firefox", genericName: "Web Browser", execString: "/usr/bin/firefox %u", categories: ["Network", "WebBrowser"], keywords: ["Internet", "WWW", "Web"], comment: "Browse the Web" },
+        { id: "waterfox.desktop", name: "Waterfox", genericName: "Web Browser", execString: "waterfox", categories: ["Network", "WebBrowser"], keywords: ["Internet"], comment: "Privacy browser" },
+        { id: "spotify.desktop", name: "Spotify", genericName: "Music Player", execString: "spotify", categories: ["AudioVideo", "Music"], keywords: ["Song"], comment: "Listen to music" },
+        { id: "vscode.desktop", name: "Visual Studio Code", genericName: "Code Editor", execString: "code", categories: ["Development", "IDE"], keywords: ["VSC", "Editor"], comment: "Code Editing" },
+        { id: "cafe.desktop", name: "Café Reader", genericName: "Document Viewer", execString: "cafe", categories: ["Office"], keywords: ["Édition", "PDF"], comment: "Read café docs" },
+        { id: "ru.desktop", name: "Музыка", genericName: "Аудио", execString: "muzyka", categories: ["Audio"], keywords: ["песни"], comment: "" },
+        { id: "emoji.desktop", name: "🔥 FireApp", genericName: "Rocket", execString: "fireapp", categories: ["Utility"], keywords: ["🔥"], comment: "Line1\nLine2" },
+        { id: "dup1.desktop", name: "Terminal", genericName: "Shell", execString: "kitty", categories: ["System"], keywords: ["console"], comment: "" },
+        { id: "dup2.desktop", name: "Terminal", genericName: "Shell 2", execString: "alacritty", categories: ["System"], keywords: ["gpu"], comment: "" }
+    ];
+    const indexed = search.indexApplications(entries.map(e => search.prepareApplication(e)));
+    const unindexed = search.sortApplicationsLikeRofi(entries.map(e => search.prepareApplication(e)), null);
+    const hist = { "waterfox.desktop": 5, "spotify.desktop": 3, "dup2.desktop": 2 };
+    const queries = [
+        "f", "e", "z", "fi", "fire", "web fire", "fire -water", "-spotify",
+        "ашкуащч", "музыка", "cafe", "vsc", "frfx", "Fire", "🔥", "ter", "nope"
+    ];
+    const optionSets = [
+        {},
+        { preferNameMatch: false },
+        { caseSensitive: true },
+        { normalizeMatch: true },
+        { matchingMethod: "fuzzy" },
+        { matchingMethod: "prefix" },
+        { matchingMethod: "glob" },
+        { matchingMethod: "regex" },
+        { sort: true, sortingMethod: "normal" },
+        { sort: true, sortingMethod: "fzf" },
+        { sort: true, sortingMethod: "fzf", matchingMethod: "fuzzy" },
+        { drunHistory: hist },
+        { drunHistory: hist, preferNameMatch: false },
+        { matchFieldsSpec: "name" },
+        { matchFieldsSpec: "all" }
+    ];
+
+    for (const opts of optionSets) {
+        for (const q of queries) {
+            assert.deepEqual(
+                Array.from(search.search(q, indexed, opts), x => x.id),
+                Array.from(search.search(q, unindexed, opts), x => x.id),
+                `mismatch for q=${JSON.stringify(q)} opts=${JSON.stringify(opts)}`
+            );
+        }
+    }
+});
