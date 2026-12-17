@@ -126,3 +126,27 @@ test("English, empty, and unsupported-script searches keep working", () => {
     assert.deepEqual(matches("無関係", applications), []);
     assert.deepEqual(matches("東京", [{ name: "東京" }]), ["東京"]);
 });
+
+test("indexApplications and returnResults match unindexed search across modes", () => {
+    const entries = [
+        { id: "cafe.desktop", name: "Café Reader", genericName: "Document Viewer", execString: "cafe", icon: "cafe" },
+        { id: "firefox.desktop", name: "Firefox", genericName: "Web Browser", execString: "firefox", icon: "firefox" },
+        { id: "helper.desktop", name: "Helper", execString: "firefox-helper", icon: "helper" },
+        { id: "spotify.desktop", name: "Spotify", genericName: "Music", execString: "spotify", icon: "spotify" }
+    ];
+    const hist = { "spotify.desktop": 2, "cafe.desktop": 1 };
+    const indexed = search.indexApplications(entries.map(e => search.prepareApplication(e)));
+
+    assert.deepEqual(
+        Array.from(search.search("cafe", indexed, { normalizeMatch: true, returnResults: true }), r => r.title),
+        ["Café Reader"]
+    );
+    assert.deepEqual(
+        Array.from(search.search("fire", indexed, { drunHistory: hist, returnResults: true }), r => r.id),
+        ["firefox.desktop", "helper.desktop"]
+    );
+    assert.deepEqual(
+        Array.from(search.search("e", indexed, { preferNameMatch: false, drunHistory: hist }), e => e.id),
+        ["cafe.desktop", "firefox.desktop", "helper.desktop"]
+    );
+});
