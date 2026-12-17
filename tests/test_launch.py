@@ -183,6 +183,44 @@ class MenuTests(unittest.TestCase):
         toggle.stdout.close()
         toggle.stderr.close()
 
+    def test_fast_ctl_bypasses_qs_ipc(self):
+        # Start once via qs ipc so instance_file is written.
+        proc = self.launch("--hidden")
+        proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0)
+        calls_before = len(self.calls())
+        # Simulate shell.qml creating its inotify-watched control file.
+        ctl = self.runtime / "applesearch" / "ctl-wayland-test"
+        ctl.write_text(f"ready\t{self.instance.pid}\n")
+        # Subsequent toggles append straight to ctl without invoking qs ipc.
+        proc2 = self.launch()
+        proc2.communicate(timeout=10)
+        self.assertEqual(proc2.returncode, 0)
+        self.assertEqual(len(self.calls()), calls_before)
+        self.assertEqual(ctl.read_text().splitlines(), [f"ready\t{self.instance.pid}", "toggle"])
+
+    def test_cliphist_image_cache_avoids_repeated_decodes(self):
+        cache_dir = Path(self.temp.name) / "xdg-cache"
+        (cache_dir / "cliphist").mkdir(parents=True)
+        (cache_dir / "cliphist" / "db").write_bytes(b"fake-db")
+        self.env["XDG_CACHE_HOME"] = str(cache_dir)
+        log = Path(self.temp.name) / "decode.log"
+        cliphist = Path(self.env["PATH"].split(os.pathsep)[0], "cliphist")
+        cliphist.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            f"open({str(log)!r}, 'a').write(sys.argv[2] + '\\n')\n"
+            f"print(f'image {{sys.argv[2]}}', end='')\n"
+        )
+        cliphist.chmod(0o755)
+        lines = "11\t[[ binary data 1 MiB png 640x480 ]]\n12\t[[ binary data 2 MiB png 800x600 ]]\n"
+        self.assertEqual(self.menu(lines, pick="0"), ("11\t[[ binary data 1 MiB png 640x480 ]]\n", 0))
+        self.assertEqual(self.images(), {"11": "image 11", "12": "image 12"})
+        self.assertEqual(sorted(log.read_text().splitlines()), ["11", "12"])
+        # Second open reuses cached images via hardlink without invoking cliphist again.
+        self.assertEqual(self.menu(lines, pick="1"), ("12\t[[ binary data 2 MiB png 800x600 ]]\n", 0))
+        self.assertEqual(self.images(), {"11": "image 11", "12": "image 12"})
+        self.assertEqual(sorted(log.read_text().splitlines()), ["11", "12"])
+
 
 class RunTests(unittest.TestCase):
     """--run, which the panel starts apps with."""

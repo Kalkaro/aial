@@ -1,13 +1,14 @@
 {
   lib,
-  stdenvNoCC,
-  makeWrapper,
+  stdenv,
+  rustc,
+  makeBinaryWrapper,
   coreutils,
   util-linux,
   quickshell,
   version ? "unstable",
 }:
-stdenvNoCC.mkDerivation {
+stdenv.mkDerivation {
   pname = "aial";
   inherit version;
 
@@ -20,25 +21,36 @@ stdenvNoCC.mkDerivation {
       ../Theme.qml
       ../rofi-search.js
       ../launch.sh
+      ../src
       ../fonts
       ../licenses
       ../LICENSE
     ];
   };
 
-  nativeBuildInputs = [ makeWrapper ];
+  nativeBuildInputs = [
+    rustc
+    makeBinaryWrapper
+  ];
 
   dontConfigure = true;
-  dontBuild = true;
 
-  # launch.sh finds its QML next to itself, so it stays in share/aial and the
-  # command is a wrapper that puts Quickshell, flock and setsid on PATH.
+  buildPhase = ''
+    runHook preBuild
+
+    rustc -O -C opt-level=3 -C lto=thin -C strip=symbols -o aial src/main.rs
+
+    runHook postBuild
+  '';
+
+  # The native launcher finds its QML next to itself, so it stays in share/aial
+  # and bin/aial is a zero-bash binary wrapper putting Quickshell on PATH.
   installPhase = ''
     runHook preInstall
 
     mkdir -p $out/share/aial $out/bin
-    cp -r shell.qml Config.qml Spring.qml Theme.qml rofi-search.js launch.sh fonts licenses LICENSE $out/share/aial/
-    makeWrapper $out/share/aial/launch.sh $out/bin/aial \
+    cp -r aial shell.qml Config.qml Spring.qml Theme.qml rofi-search.js launch.sh fonts licenses LICENSE $out/share/aial/
+    makeBinaryWrapper $out/share/aial/aial $out/bin/aial \
       --prefix PATH : ${
         lib.makeBinPath [
           coreutils

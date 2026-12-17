@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-cd "$project_dir"
+script_path="${BASH_SOURCE[0]}"
+if [[ "$script_path" == */* ]]; then
+    cd -- "${script_path%/*}"
+fi
+project_dir="$PWD"
+
+# Delegate to the native Rust launcher when built and up to date.
+if [[ -x "$project_dir/aial" && ! "$project_dir/src/main.rs" -nt "$project_dir/aial" ]]; then
+    exec "$project_dir/aial" "$@"
+fi
 
 # Sets terminal to $TERMINAL or the first of these installed, with the
 # arguments that go before the command it runs.
@@ -275,17 +283,11 @@ fi
 export APPLESEARCH_NAMESPACE="$namespace"
 export APPLESEARCH_SOURCE_DIR="$project_dir"
 
-qs_bin="$(command -v qs || command -v quickshell || true)"
-if [[ -z "$qs_bin" ]]; then
-    printf 'Install Quickshell 0.3+ first: https://quickshell.org\n' >&2
-    exit 1
-fi
-
 # One resident instance per display and namespace, shared by both launchers.
 instance_dir="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/applesearch"
 display_tag="${WAYLAND_DISPLAY:-${DISPLAY:-default}}"
 display_tag="${display_tag//[^a-zA-Z0-9_.-]/_}"
-mkdir -p -m 700 "$instance_dir"
+[[ -d "$instance_dir" ]] || mkdir -p -m 700 "$instance_dir"
 instance_tag="$display_tag"
 config_dir="$project_dir"
 if [[ "$namespace" != aial ]]; then
@@ -295,20 +297,74 @@ if [[ "$namespace" != aial ]]; then
     config_dir="$instance_dir/config-$instance_tag"
 fi
 instance_file="$instance_dir/instance-$instance_tag"
+ctl_file="$instance_dir/ctl-$instance_tag"
+export APPLESEARCH_CTL="$ctl_file"
 
 # cliphist lists a copied image as "ID<TAB>[[ binary data 2 MiB png 1920x1080 ]]".
 # The menu shows those in its first 100 lines, all it lists, as thumbnails,
 # decoded here into its images folder, each in a file named by its ID.
 decode_images() {
-    local line pattern=$'^([0-9]+)\t\\[\\[ binary data [^\t]* [0-9]+x[0-9]+ \\]\\]$'
+    local line id meta key cached out line_no=0
+    local pattern=$'^([0-9]+)\t\\[\\[ binary data ([^\t]* [0-9]+x[0-9]+) \\]\\]$'
+    local ids=() metas=()
     mkdir "$menu_dir/images"
-    command -v cliphist >/dev/null || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
+        (( ++line_no > 100 )) && break
         [[ "$line" =~ $pattern ]] || continue
-        # An entry deleted since it was listed keeps the image icon.
-        cliphist decode "${BASH_REMATCH[1]}" > "$menu_dir/images/${BASH_REMATCH[1]}" 2>/dev/null ||
-            rm -f -- "$menu_dir/images/${BASH_REMATCH[1]}"
-    done < <(head -n 100 -- "$menu_dir/lines")
+        ids+=("${BASH_REMATCH[1]}")
+        metas+=("${BASH_REMATCH[2]}")
+    done < "$menu_dir/lines"
+    (( ${#ids[@]} )) || return 0
+    command -v cliphist >/dev/null || return 0
+
+    # Cache decoded clipboard images across menu opens keyed by cliphist DB inode + entry ID/metadata.
+    local db_path="${XDG_CACHE_HOME:-$HOME/.cache}/cliphist/db"
+    local cache_dir="" db_tag=""
+    if [[ -f "$db_path" ]]; then
+        db_tag="$(stat -Lc '%d-%i' -- "$db_path" 2>/dev/null || true)"
+        if [[ -n "$db_tag" ]]; then
+            cache_dir="$instance_dir/imgcache-$db_tag"
+            [[ -d "$cache_dir" ]] || mkdir -p -m 700 "$cache_dir"
+        fi
+    fi
+
+    local i active=0 max_jobs=8
+    local pids=()
+    for (( i = 0; i < ${#ids[@]}; i++ )); do
+        id="${ids[i]}"
+        meta="${metas[i]//[^a-zA-Z0-9_.-]/_}"
+        out="$menu_dir/images/$id"
+        if [[ -n "$cache_dir" ]]; then
+            cached="$cache_dir/${id}-${meta}"
+            if [[ -s "$cached" ]] && ln -f -- "$cached" "$out" 2>/dev/null; then
+                continue
+            fi
+            (
+                local tmp="$cached.tmp.$$"
+                if cliphist decode "$id" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+                    mv -f -- "$tmp" "$cached" && ln -f -- "$cached" "$out" 2>/dev/null || cp -f -- "$cached" "$out"
+                else
+                    rm -f -- "$tmp" "$out"
+                fi
+            ) &
+        else
+            (
+                if ! cliphist decode "$id" > "$out" 2>/dev/null; then
+                    rm -f -- "$out"
+                fi
+            ) &
+        fi
+        pids+=("$!")
+        (( ++active ))
+        if (( active >= max_jobs )); then
+            wait "${pids[0]}" 2>/dev/null || true
+            pids=("${pids[@]:1}")
+            (( active-- ))
+        fi
+    done
+    if (( ${#pids[@]} )); then
+        wait "${pids[@]}" 2>/dev/null || true
+    fi
 }
 
 if [[ "$action" == menu ]]; then
@@ -322,10 +378,75 @@ if [[ "$action" == menu ]]; then
     [[ -s "$menu_dir/lines" ]] || exit 1
     decode_images
 fi
+
+# Zero-fork check that no source file is newer than the running instance record.
+sources_fresh() {
+    local ref="$1"
+    ! [[ shell.qml -nt "$ref" || Config.qml -nt "$ref" || Spring.qml -nt "$ref" ||
+         Theme.qml -nt "$ref" || rofi-search.js -nt "$ref" || launch.sh -nt "$ref" ||
+         fonts/Geist.ttf -nt "$ref" || fonts/OFL.txt -nt "$ref" ]]
+}
+
+# Exits once the action is done; a menu first waits for its line and prints it.
+finish() {
+    [[ "$action" == menu ]] || exit 0
+    # Let other launches through while the menu is open.
+    exec 9>&- 2>/dev/null || true
+    if [[ ! -s "$menu_dir/result" ]]; then
+        # Zero-fork wait using a dummy FIFO with bash's built-in read timeout.
+        mkfifo "$menu_dir/.wait"
+        exec 8<>"$menu_dir/.wait"
+        while [[ ! -s "$menu_dir/result" ]]; do
+            # An instance that stopped can no longer answer.
+            kill -0 "$menu_pid" 2>/dev/null || exit 1
+            read -r -t 0.008 -u 8 || true
+        done
+        exec 8>&-
+    fi
+    mapfile -t result < "$menu_dir/result"
+    [[ "${result[0]:-}" == selected ]] || exit 1
+    printf '%s\n' "${result[1]:-}"
+    exit 0
+}
+
+# Fast lock-free, zero-fork path: append directly to Quickshell's inotify-watched ctl file.
+fast_ctl_send() {
+    local pid="$1" hdr=""
+    [[ -f "$ctl_file" ]] || return 1
+    IFS= read -r hdr < "$ctl_file" || return 1
+    [[ "$hdr" == $'ready\t'"$pid" ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [[ "$action" == menu ]]; then
+        menu_pid="$pid"
+        printf 'menu\t%s\t%s\t%s\n' "$menu_dir/lines" "$menu_dir/result" "$menu_dir/images" >> "$ctl_file"
+    else
+        printf '%s\n' "$action" >> "$ctl_file"
+    fi
+}
+
+if [[ -f "$instance_file" ]]; then
+    inst_pid="" inst_qs="" inst_dir=""
+    {
+        IFS= read -r inst_pid || true
+        IFS= read -r inst_qs || true
+        IFS= read -r inst_dir || true
+    } < "$instance_file"
+    if [[ "$inst_pid" =~ ^[0-9]+$ ]] && { [[ "$action" == quit ]] || { [[ "$inst_dir" == "$project_dir" ]] && sources_fresh "$instance_file"; }; }; then
+        if fast_ctl_send "$inst_pid"; then
+            [[ "$action" != quit ]] || rm -f "$instance_file"
+            finish
+        fi
+    fi
+fi
+
+qs_bin="$(command -v qs || command -v quickshell || true)"
+if [[ -z "$qs_bin" ]]; then
+    printf 'Install Quickshell 0.3+ first: https://quickshell.org\n' >&2
+    exit 1
+fi
+
 exec 9>"$instance_dir/launch-$instance_tag.lock"
 flock -x 9
-source_hash="$(sha256sum shell.qml Config.qml Spring.qml Theme.qml rofi-search.js launch.sh fonts/Geist.ttf fonts/OFL.txt | sha256sum)"
-source_hash="${source_hash%% *}"
 
 # Runs the action in an instance, through the qs ipc command given.
 request() {
@@ -338,31 +459,16 @@ request() {
     fi
 }
 
-# Exits once the action is done; a menu first waits for its line and prints it.
-finish() {
-    [[ "$action" == menu ]] || exit 0
-    # Let other launches through while the menu is open.
-    exec 9>&-
-    while [[ ! -s "$menu_dir/result" ]]; do
-        # An instance that stopped can no longer answer.
-        kill -0 "$menu_pid" 2>/dev/null || exit 1
-        sleep 0.02
-    done
-    mapfile -t result < "$menu_dir/result"
-    [[ "${result[0]:-}" == selected ]] || exit 1
-    printf '%s\n' "${result[1]:-}"
-    exit 0
-}
-
 if [[ -f "$instance_file" ]]; then
     mapfile -t instance < "$instance_file"
     if [[ "${instance[0]:-}" =~ ^[0-9]+$ && -x "${instance[1]:-}" ]]; then
-        if [[ "${instance[2]:-}" == "$source_hash" || "$action" == quit ]]; then
-            if request "${instance[1]}" ipc --pid "${instance[0]}"; then
+        if [[ "$action" == quit ]] || { [[ "${instance[2]:-}" == "$project_dir" ]] && sources_fresh "$instance_file"; }; then
+            if fast_ctl_send "${instance[0]}" || request "${instance[1]}" ipc --pid "${instance[0]}"; then
                 [[ "$action" != quit ]] || rm -f "$instance_file"
                 finish
             fi
-        elif "${instance[1]}" ipc --pid "${instance[0]}" call spotlight quit >/dev/null 2>&1; then
+        elif { ctl_hdr=""; [[ -f "$ctl_file" ]] && IFS= read -r ctl_hdr < "$ctl_file" && [[ "$ctl_hdr" == $'ready\t'"${instance[0]}" ]] && kill -0 "${instance[0]}" 2>/dev/null && printf 'quit\n' >> "$ctl_file"; } \
+             || "${instance[1]}" ipc --pid "${instance[0]}" call spotlight quit >/dev/null 2>&1; then
             for _ in {1..10}; do
                 kill -0 "${instance[0]}" 2>/dev/null || break
                 sleep 0.03
@@ -376,7 +482,7 @@ record_instance() {
     local instance_pid
     instance_pid="$("$qs_bin" ipc -p "$config_dir" call spotlight processId)"
     if [[ "$instance_pid" =~ ^[0-9]+$ ]]; then
-        printf '%s\n' "$instance_pid" "$qs_bin" "$source_hash" > "$instance_file.tmp"
+        printf '%s\n' "$instance_pid" "$qs_bin" "$project_dir" > "$instance_file.tmp"
         mv -f "$instance_file.tmp" "$instance_file"
     fi
 }

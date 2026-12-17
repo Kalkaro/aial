@@ -8,13 +8,14 @@ in
 {
   inherit package;
 
-  shell = pkgs.mkShellNoCC {
-    # ./launch.sh needs Quickshell, flock and setsid; Node.js and Python run the tests.
+  shell = pkgs.mkShell {
+    # ./launch.sh / ./aial need Quickshell, flock and setsid; rustc builds ./aial; Node.js and Python run the tests.
     packages = with pkgs; [
       bash
       coreutils
       util-linux
       quickshell
+      rustc
       package
       nodejs
       python3
