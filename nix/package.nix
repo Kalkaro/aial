@@ -38,7 +38,7 @@ stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
 
-    rustc -O -C opt-level=3 -C lto=thin -C strip=symbols -o aial src/main.rs
+    rustc -C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols -o aial src/main.rs
 
     runHook postBuild
   '';

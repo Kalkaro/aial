@@ -320,11 +320,13 @@ decode_images() {
     # Cache decoded clipboard images across menu opens keyed by cliphist DB inode + entry ID/metadata.
     local db_path="${XDG_CACHE_HOME:-$HOME/.cache}/cliphist/db"
     local cache_dir="" db_tag=""
+    img_cache_dir=""
     if [[ -f "$db_path" ]]; then
         db_tag="$(stat -Lc '%d-%i' -- "$db_path" 2>/dev/null || true)"
         if [[ -n "$db_tag" ]]; then
             cache_dir="$instance_dir/imgcache-$db_tag"
             [[ -d "$cache_dir" ]] || mkdir -p -m 700 "$cache_dir"
+            img_cache_dir="$cache_dir"
         fi
     fi
 
@@ -418,7 +420,11 @@ fast_ctl_send() {
     kill -0 "$pid" 2>/dev/null || return 1
     if [[ "$action" == menu ]]; then
         menu_pid="$pid"
-        printf 'menu\t%s\t%s\t%s\n' "$menu_dir/lines" "$menu_dir/result" "$menu_dir/images" >> "$ctl_file"
+        if [[ -n "${img_cache_dir:-}" ]]; then
+            printf 'menu\t%s\t%s\t%s\t%s\n' "$menu_dir/lines" "$menu_dir/result" "$menu_dir/images" "$img_cache_dir" >> "$ctl_file"
+        else
+            printf 'menu\t%s\t%s\t%s\n' "$menu_dir/lines" "$menu_dir/result" "$menu_dir/images" >> "$ctl_file"
+        fi
     else
         printf '%s\n' "$action" >> "$ctl_file"
     fi

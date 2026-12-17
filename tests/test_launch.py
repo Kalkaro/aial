@@ -221,6 +221,45 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(self.images(), {"11": "image 11", "12": "image 12"})
         self.assertEqual(sorted(log.read_text().splitlines()), ["11", "12"])
 
+    def test_fast_ctl_menu_passes_stable_imgcache_path(self):
+        # Start once so instance_file exists, then attach a fake ready ctl file.
+        proc = self.launch("--hidden")
+        proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0)
+        ctl = self.runtime / "applesearch" / "ctl-wayland-test"
+        ctl.write_text(f"ready\t{self.instance.pid}\n")
+
+        cache_dir = Path(self.temp.name) / "xdg-cache"
+        (cache_dir / "cliphist").mkdir(parents=True)
+        (cache_dir / "cliphist" / "db").write_bytes(b"fake-db")
+        self.env["XDG_CACHE_HOME"] = str(cache_dir)
+        cliphist = Path(self.env["PATH"].split(os.pathsep)[0], "cliphist")
+        cliphist.write_text(f"#!{sys.executable}" + FAKE_CLIPHIST)
+        cliphist.chmod(0o755)
+
+        lines = "11\t[[ binary data 1 MiB png 640x480 ]]\n"
+        menu_proc = self.launch(lines=lines)
+        menu_proc.stdin.write(lines)
+        menu_proc.stdin.close()
+
+        deadline = time.monotonic() + 5
+        menu_line = ""
+        while time.monotonic() < deadline:
+            ctl_lines = ctl.read_text().splitlines()
+            if len(ctl_lines) >= 2:
+                menu_line = ctl_lines[1]
+                break
+            time.sleep(0.01)
+        self.assertTrue(menu_line.startswith("menu\t"), f"expected menu ctl line, got {menu_line!r}")
+        parts = menu_line.split("\t")
+        self.assertEqual(len(parts), 5, f"expected 5 columns with imgcache path, got {parts!r}")
+        self.assertTrue(Path(parts[4]).is_dir())
+        self.assertTrue((Path(parts[4]) / "11-1_MiB_png_640x480").is_file())
+        # Answer the menu so the launcher exits cleanly.
+        Path(parts[2]).write_text("selected\n" + lines)
+        out, _ = menu_proc.communicate(timeout=5)
+        self.assertEqual((out, menu_proc.returncode), (lines, 0))
+
 
 class RunTests(unittest.TestCase):
     """--run, which the panel starts apps with."""

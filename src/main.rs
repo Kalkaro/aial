@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::{c_void, CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -742,10 +742,11 @@ fn mtime_ns(path: &Path) -> Option<(i64, i64)> {
     Some((m.mtime(), m.mtime_nsec()))
 }
 
-fn sources_fresh(project_dir: &Path, instance_file: &Path) -> bool {
-    let Some(ref_time) = mtime_ns(instance_file) else {
-        return false;
-    };
+fn sources_fresh_with_ref(project_dir: &Path, ref_time: (i64, i64)) -> bool {
+    // Files inside the immutable Nix store never change on disk.
+    if project_dir.as_os_str().as_bytes().starts_with(b"/nix/store/") {
+        return true;
+    }
     for rel in SOURCE_FILES {
         let Some(t) = mtime_ns(&project_dir.join(rel)) else {
             return false;
@@ -785,29 +786,78 @@ fn parse_cliphist_image_line(line: &str) -> Option<(&str, &str)> {
     Some((id, inner))
 }
 
-fn decode_images(menu_dir: &Path, instance_dir: &Path) {
+fn copy_stdin_and_collect_images(lines_path: &Path) -> io::Result<(u64, Vec<(String, String)>)> {
+    let mut out = File::create(lines_path)?;
+    let mut stdin = io::stdin().lock();
+    let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
+    let mut line_count: usize = 0;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut targets: Vec<(String, String)> = Vec::new();
+
+    loop {
+        let n = stdin.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        out.write_all(chunk)?;
+        total += n as u64;
+
+        if line_count < 100 {
+            let mut start = 0;
+            for (idx, &b) in chunk.iter().enumerate() {
+                if b == b'\n' {
+                    line_buf.extend_from_slice(&chunk[start..idx]);
+                    if line_buf.last() == Some(&b'\r') {
+                        line_buf.pop();
+                    }
+                    if let Ok(line) = std::str::from_utf8(&line_buf) {
+                        if let Some((id, meta)) = parse_cliphist_image_line(line) {
+                            targets.push((id.to_string(), sanitize_tag(meta)));
+                        }
+                    }
+                    line_buf.clear();
+                    line_count += 1;
+                    start = idx + 1;
+                    if line_count >= 100 {
+                        break;
+                    }
+                }
+            }
+            if line_count < 100 && start < n {
+                line_buf.extend_from_slice(&chunk[start..]);
+            }
+        }
+    }
+
+    if line_count < 100 && !line_buf.is_empty() {
+        if line_buf.last() == Some(&b'\r') {
+            line_buf.pop();
+        }
+        if let Ok(line) = std::str::from_utf8(&line_buf) {
+            if let Some((id, meta)) = parse_cliphist_image_line(line) {
+                targets.push((id.to_string(), sanitize_tag(meta)));
+            }
+        }
+    }
+
+    Ok((total, targets))
+}
+
+fn decode_images(
+    menu_dir: &Path,
+    instance_dir: &Path,
+    targets: Vec<(String, String)>,
+) -> Option<PathBuf> {
     let images_dir = menu_dir.join("images");
     let _ = fs::create_dir(&images_dir);
 
-    let Ok(lines_file) = File::open(menu_dir.join("lines")) else {
-        return;
-    };
-    let reader = BufReader::new(lines_file);
-    let mut targets: Vec<(String, String)> = Vec::new();
-    for (idx, line_res) in reader.lines().enumerate() {
-        if idx >= 100 {
-            break;
-        }
-        let Ok(line) = line_res else { break };
-        if let Some((id, meta)) = parse_cliphist_image_line(&line) {
-            targets.push((id.to_string(), sanitize_tag(meta)));
-        }
-    }
     if targets.is_empty() {
-        return;
+        return None;
     }
     let Some(cliphist_bin) = find_in_path(OsStr::new("cliphist")) else {
-        return;
+        return None;
     };
 
     // Persistent decoded image cache keyed by cliphist DB (dev, ino) + entry id + descriptor.
@@ -842,7 +892,7 @@ fn decode_images(menu_dir: &Path, instance_dir: &Path) {
         }
     }
     if to_decode.is_empty() {
-        return;
+        return cache_dir;
     }
 
     let workers = to_decode.len().min(8);
@@ -918,6 +968,37 @@ fn decode_images(menu_dir: &Path, instance_dir: &Path) {
     for h in handles {
         let _ = h.join();
     }
+    cache_dir
+}
+
+fn header_matches_pid(buf: &[u8], pid: i32) -> bool {
+    let line = match buf.iter().position(|&b| b == b'\n') {
+        Some(pos) => {
+            if pos > 0 && buf[pos - 1] == b'\r' {
+                &buf[..pos - 1]
+            } else {
+                &buf[..pos]
+            }
+        }
+        None => buf,
+    };
+    let Some(rest) = line.strip_prefix(b"ready\t") else {
+        return false;
+    };
+    let mut num = [0u8; 16];
+    let mut n = pid as u32;
+    let mut i = num.len();
+    if n == 0 {
+        i -= 1;
+        num[i] = b'0';
+    } else {
+        while n > 0 {
+            i -= 1;
+            num[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    rest == &num[i..]
 }
 
 fn fast_ctl_send(
@@ -925,42 +1006,50 @@ fn fast_ctl_send(
     pid: i32,
     action: Action,
     menu_dir: Option<&Path>,
+    img_cache: Option<&Path>,
 ) -> bool {
-    let Ok(f) = File::open(ctl_file) else {
+    let Ok(mut f) = OpenOptions::new().read(true).append(true).open(ctl_file) else {
         return false;
     };
-    let mut reader = BufReader::new(f);
-    let mut hdr = String::new();
-    if reader.read_line(&mut hdr).is_err() {
+    let mut hdr_buf = [0u8; 64];
+    let Ok(n) = f.read(&mut hdr_buf) else {
         return false;
-    }
-    let expected = format!("ready\t{pid}");
-    if hdr.trim_end_matches(['\r', '\n']) != expected {
+    };
+    if n == 0 || !header_matches_pid(&hdr_buf[..n], pid) {
         return false;
     }
     if !pid_alive(pid) {
         return false;
     }
-    let Ok(mut out) = OpenOptions::new().append(true).open(ctl_file) else {
-        return false;
-    };
-    let payload = match action {
+    match action {
+        Action::Toggle => f.write_all(b"toggle\n").is_ok(),
+        Action::Hide => f.write_all(b"hide\n").is_ok(),
+        Action::Quit => f.write_all(b"quit\n").is_ok(),
         Action::Menu => {
             let md = menu_dir.unwrap();
-            format!(
-                "menu\t{}\t{}\t{}\n",
-                md.join("lines").to_string_lossy(),
-                md.join("result").to_string_lossy(),
-                md.join("images").to_string_lossy()
-            )
+            let payload = if let Some(cdir) = img_cache {
+                format!(
+                    "menu\t{}\t{}\t{}\t{}\n",
+                    md.join("lines").to_string_lossy(),
+                    md.join("result").to_string_lossy(),
+                    md.join("images").to_string_lossy(),
+                    cdir.to_string_lossy()
+                )
+            } else {
+                format!(
+                    "menu\t{}\t{}\t{}\n",
+                    md.join("lines").to_string_lossy(),
+                    md.join("result").to_string_lossy(),
+                    md.join("images").to_string_lossy()
+                )
+            };
+            f.write_all(payload.as_bytes()).is_ok()
         }
-        _ => format!("{}\n", action.as_str()),
-    };
-    out.write_all(payload.as_bytes()).is_ok()
+    }
 }
 
 fn fast_ctl_quit(ctl_file: &Path, pid: i32) -> bool {
-    fast_ctl_send(ctl_file, pid, Action::Quit, None)
+    fast_ctl_send(ctl_file, pid, Action::Quit, None, None)
 }
 
 fn qs_ipc_request(
@@ -1082,13 +1171,27 @@ fn finish_menu(menu_dir: &Path, menu_pid: i32, lock_file: Option<File>) -> i32 {
     0
 }
 
-fn read_instance_file(path: &Path) -> Option<(i32, PathBuf, PathBuf)> {
-    let text = fs::read_to_string(path).ok()?;
+fn read_instance_file(path: &Path) -> Option<(i32, PathBuf, PathBuf, (i64, i64))> {
+    let mut f = File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    let mtime = (meta.mtime(), meta.mtime_nsec());
+    let mut stack_buf = [0u8; 512];
+    let n = f.read(&mut stack_buf).ok()?;
+    let mut heap_buf: Vec<u8>;
+    let bytes: &[u8] = if n < stack_buf.len() {
+        &stack_buf[..n]
+    } else {
+        heap_buf = Vec::with_capacity(1024);
+        heap_buf.extend_from_slice(&stack_buf);
+        f.read_to_end(&mut heap_buf).ok()?;
+        &heap_buf
+    };
+    let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
     let pid: i32 = lines.next()?.trim().parse().ok()?;
     let qs = PathBuf::from(lines.next()?);
     let dir = PathBuf::from(lines.next().unwrap_or(""));
-    Some((pid, qs, dir))
+    Some((pid, qs, dir, mtime))
 }
 
 fn copy_atomic(src: &Path, dst: &Path) -> io::Result<()> {
@@ -1100,7 +1203,6 @@ fn copy_atomic(src: &Path, dst: &Path) -> io::Result<()> {
 
 fn main() {
     let project_dir = resolve_project_dir();
-    let _ = env::set_current_dir(&project_dir);
 
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if let Some(first) = args.first() {
@@ -1180,9 +1282,6 @@ fn main() {
     } else {
         PathBuf::from(env::var("HOME").unwrap_or_default()).join(".cache/applesearch")
     };
-    if ensure_dir_700(&instance_dir).is_err() {
-        process::exit(1);
-    }
 
     let display_raw = env::var("WAYLAND_DISPLAY")
         .ok()
@@ -1203,34 +1302,41 @@ fn main() {
 
     let mut _menu_guard: Option<TempDirGuard> = None;
     let mut menu_dir: Option<PathBuf> = None;
+    let mut img_cache: Option<PathBuf> = None;
     if action == Action::Menu {
+        if ensure_dir_700(&instance_dir).is_err() {
+            process::exit(1);
+        }
         install_signal_handlers();
         let Ok(md) = make_temp_dir(&instance_dir, "menu.") else {
             process::exit(1);
         };
         _menu_guard = Some(TempDirGuard { path: md.clone() });
         let lines_path = md.join("lines");
-        {
-            let Ok(mut f) = File::create(&lines_path) else {
-                process::exit(1);
-            };
-            let mut stdin = io::stdin().lock();
-            if io::copy(&mut stdin, &mut f).is_err() {
-                process::exit(1);
-            }
-        }
-        if fs::metadata(&lines_path).map(|m| m.len() == 0).unwrap_or(true) {
+        let Ok((total_bytes, image_targets)) = copy_stdin_and_collect_images(&lines_path) else {
+            drop(_menu_guard);
+            process::exit(1);
+        };
+        if total_bytes == 0 {
             drop(_menu_guard);
             process::exit(1);
         }
-        decode_images(&md, &instance_dir);
+        img_cache = decode_images(&md, &instance_dir, image_targets);
         menu_dir = Some(md);
     }
 
-    // Ultra-fast lock-free warm path: ~0.4ms end-to-end with zero forks.
-    if let Some((inst_pid, _inst_qs, inst_dir)) = read_instance_file(&instance_file) {
-        if action == Action::Quit || (inst_dir == project_dir && sources_fresh(&project_dir, &instance_file)) {
-            if fast_ctl_send(&ctl_file, inst_pid, action, menu_dir.as_deref()) {
+    // Ultra-fast lock-free warm path: minimal syscalls, zero forks, zero dir stat.
+    if let Some((inst_pid, _inst_qs, inst_dir, inst_mtime)) = read_instance_file(&instance_file) {
+        if action == Action::Quit
+            || (inst_dir == project_dir && sources_fresh_with_ref(&project_dir, inst_mtime))
+        {
+            if fast_ctl_send(
+                &ctl_file,
+                inst_pid,
+                action,
+                menu_dir.as_deref(),
+                img_cache.as_deref(),
+            ) {
                 if action == Action::Quit {
                     let _ = fs::remove_file(&instance_file);
                 }
@@ -1246,6 +1352,10 @@ fn main() {
     }
 
     // Locked fallback & cold-start path.
+    if ensure_dir_700(&instance_dir).is_err() {
+        drop(_menu_guard);
+        process::exit(1);
+    }
     let Some(qs_bin) = find_in_path(OsStr::new("qs")).or_else(|| find_in_path(OsStr::new("quickshell"))) else {
         eprintln!("Install Quickshell 0.3+ first: https://quickshell.org");
         drop(_menu_guard);
@@ -1264,13 +1374,19 @@ fn main() {
         }
     }
 
-    if let Some((inst_pid, inst_qs, inst_dir)) = read_instance_file(&instance_file) {
+    if let Some((inst_pid, inst_qs, inst_dir, inst_mtime)) = read_instance_file(&instance_file) {
         if is_executable(&inst_qs) {
             if action == Action::Quit
-                || (inst_dir == project_dir && sources_fresh(&project_dir, &instance_file))
+                || (inst_dir == project_dir && sources_fresh_with_ref(&project_dir, inst_mtime))
             {
                 let pid_os = OsString::from(inst_pid.to_string());
-                let sent_pid = if fast_ctl_send(&ctl_file, inst_pid, action, menu_dir.as_deref()) {
+                let sent_pid = if fast_ctl_send(
+                    &ctl_file,
+                    inst_pid,
+                    action,
+                    menu_dir.as_deref(),
+                    img_cache.as_deref(),
+                ) {
                     Some(inst_pid)
                 } else {
                     qs_ipc_request(
@@ -1388,7 +1504,7 @@ fn main() {
 
     if action == Action::Menu {
         let mpid = recorded_pid
-            .filter(|&p| fast_ctl_send(&ctl_file, p, action, menu_dir.as_deref()))
+            .filter(|&p| fast_ctl_send(&ctl_file, p, action, menu_dir.as_deref(), img_cache.as_deref()))
             .or_else(|| {
                 qs_ipc_request(
                     &qs_bin,
